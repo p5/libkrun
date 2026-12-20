@@ -1,7 +1,9 @@
-use std::cmp;
+use crate::virtio::QueueWorker;
 use std::os::fd::AsRawFd;
 use std::result;
-use std::thread;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::{cmp, io};
 
 use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
@@ -20,6 +22,7 @@ use crate::virtio::{DeviceQueue, InterruptTransport};
 use std::os::fd::RawFd;
 
 pub struct NetWorker {
+    stop: Arc<AtomicBool>,
     rx_q: DeviceQueue,
     tx_q: DeviceQueue,
     interrupt: InterruptTransport,
@@ -65,6 +68,7 @@ impl NetWorker {
         };
 
         Ok(Self {
+            stop: Arc::default(),
             rx_q,
             tx_q,
 
@@ -83,14 +87,37 @@ impl NetWorker {
         })
     }
 
-    pub fn run(self) {
-        thread::Builder::new()
-            .name("virtio-net worker".into())
-            .spawn(|| self.work())
-            .unwrap();
+    pub(crate) fn run(self) -> io::Result<QueueWorker> {
+        let epoll = Epoll::new()?;
+
+        epoll.ctl(
+            ControlOperation::Add,
+            self.rx_q.event.as_raw_fd(),
+            &EpollEvent::new(EventSet::IN, self.rx_q.event.as_raw_fd() as u64),
+        )?;
+        epoll.ctl(
+            ControlOperation::Add,
+            self.tx_q.event.as_raw_fd(),
+            &EpollEvent::new(EventSet::IN, self.tx_q.event.as_raw_fd() as u64),
+        )?;
+        epoll.ctl(
+            ControlOperation::Add,
+            self.backend.raw_socket_fd(),
+            &EpollEvent::new(
+                EventSet::IN | EventSet::OUT | EventSet::EDGE_TRIGGERED | EventSet::READ_HANG_UP,
+                self.backend.raw_socket_fd() as u64,
+            ),
+        )?;
+
+        QueueWorker::spawn(
+            "virtio-net worker",
+            self.stop.clone(),
+            self.rx_q.event.clone(),
+            move || self.work(epoll),
+        )
     }
 
-    fn work(mut self) {
+    fn work(mut self, mut epoll: Epoll) {
         #[cfg(target_os = "macos")]
         const TX_TIMER_FD: RawFd = -2;
 
@@ -98,32 +125,14 @@ impl NetWorker {
         let virtq_tx_ev_fd = self.tx_q.event.as_raw_fd();
         let backend_socket = self.backend.raw_socket_fd();
 
-        let mut epoll = Epoll::new().unwrap();
-
-        let _ = epoll.ctl(
-            ControlOperation::Add,
-            virtq_rx_ev_fd,
-            &EpollEvent::new(EventSet::IN, virtq_rx_ev_fd as u64),
-        );
-        let _ = epoll.ctl(
-            ControlOperation::Add,
-            virtq_tx_ev_fd,
-            &EpollEvent::new(EventSet::IN, virtq_tx_ev_fd as u64),
-        );
-        let _ = epoll.ctl(
-            ControlOperation::Add,
-            backend_socket,
-            &EpollEvent::new(
-                EventSet::IN | EventSet::OUT | EventSet::EDGE_TRIGGERED | EventSet::READ_HANG_UP,
-                backend_socket as u64,
-            ),
-        );
-
         let mut epoll_events = vec![EpollEvent::new(EventSet::empty(), 0); 32];
-        loop {
+        while !self.stop.load(Ordering::Acquire) {
             match epoll.wait(epoll_events.len(), -1, epoll_events.as_mut_slice()) {
                 Ok(ev_cnt) => {
                     for event in &epoll_events[0..ev_cnt] {
+                        if self.stop.load(Ordering::Acquire) {
+                            return;
+                        }
                         let source = event.fd();
                         let event_set = event.event_set();
                         match event_set {
@@ -221,7 +230,7 @@ impl NetWorker {
     // take no descriptor mean pop() refuses them: stop rather than spin.
     fn process_rx_until_blocked(&mut self, trigger: &str) {
         let mut idle_passes = 0;
-        loop {
+        while !self.stop.load(Ordering::Acquire) {
             let next_avail = self.rx_q.queue.next_avail;
             if let Err(e) = self.process_rx() {
                 log::error!("Failed to process rx: {e:?} (triggered by {trigger})");
@@ -276,6 +285,9 @@ impl NetWorker {
 
         // Read as many frames as possible.
         let result = loop {
+            if self.stop.load(Ordering::Acquire) {
+                break Ok(());
+            }
             match self.read_into_rx_frame_buf_from_backend() {
                 Ok(()) => {
                     if self.write_frame_to_guest() {
@@ -302,7 +314,7 @@ impl NetWorker {
     }
 
     fn process_tx_loop(&mut self) {
-        loop {
+        while !self.stop.load(Ordering::Acquire) {
             self.tx_q.queue.disable_notification(&self.mem).unwrap();
 
             let result = self.process_tx();
@@ -340,7 +352,9 @@ impl NetWorker {
         let mut raise_irq = false;
         let mut result = Ok(());
 
-        while let Some(head) = tx_queue.pop(&self.mem) {
+        while !self.stop.load(Ordering::Acquire)
+            && let Some(head) = tx_queue.pop(&self.mem)
+        {
             let head_index = head.index;
             let mut next_desc = Some(head);
 
@@ -419,7 +433,7 @@ impl NetWorker {
 
         if raise_irq && tx_queue.needs_notification(&self.mem).unwrap() {
             self.interrupt
-                .try_signal_used_queue()
+                .try_signal_queue(1)
                 .map_err(TxError::DeviceError)?;
         }
 

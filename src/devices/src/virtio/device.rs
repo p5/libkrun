@@ -7,7 +7,11 @@
 
 use std::io;
 use std::sync::atomic::AtomicBool;
+#[cfg(all(unix, feature = "net"))]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(all(unix, feature = "net"))]
+use std::thread::{self, JoinHandle};
 
 use super::{ActivateResult, Queue, device_status};
 use crate::BusWriteAction;
@@ -15,6 +19,42 @@ use crate::virtio::AsAny;
 use utils::eventfd::{EFD_NONBLOCK, EventFd};
 use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
 use vm_memory::{GuestMemoryMmap, GuestMemoryRegion, GuestRegionMmap};
+
+#[cfg(all(unix, feature = "net"))]
+pub(crate) struct QueueWorker {
+    stop: Arc<AtomicBool>,
+    wake: Arc<EventFd>,
+    thread: Option<JoinHandle<()>>,
+}
+
+#[cfg(all(unix, feature = "net"))]
+impl QueueWorker {
+    pub(crate) fn spawn(
+        name: &str,
+        stop: Arc<AtomicBool>,
+        wake: Arc<EventFd>,
+        work: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Self> {
+        let thread = thread::Builder::new().name(name.into()).spawn(work)?;
+        Ok(Self {
+            stop,
+            wake,
+            thread: Some(thread),
+        })
+    }
+}
+
+#[cfg(all(unix, feature = "net"))]
+impl Drop for QueueWorker {
+    fn drop(&mut self) {
+        // Workers can still hold borrowed DMA mappings while asleep in epoll.
+        self.stop.store(true, Ordering::Release);
+        let _ = self.wake.write(1);
+        if self.thread.take().unwrap().join().is_err() {
+            error!("virtio queue worker panicked");
+        }
+    }
+}
 
 /// Configuration for a single virtqueue.
 /// This is used by devices to declare their queue requirements,

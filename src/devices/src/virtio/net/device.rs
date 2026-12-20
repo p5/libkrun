@@ -15,6 +15,8 @@ use crate::virtio::{
 
 use super::backend::{ReadError, WriteError};
 use super::worker::NetWorker;
+#[cfg(unix)]
+use crate::virtio::QueueWorker;
 
 #[cfg(windows)]
 use super::unixstream::Unixstream;
@@ -97,6 +99,8 @@ pub struct Net {
     worker_socket: Option<OwnedSocket>,
     #[cfg(windows)]
     worker: Option<NetWorker>,
+    #[cfg(unix)]
+    worker: Option<QueueWorker>,
 }
 
 impl Net {
@@ -129,7 +133,6 @@ impl Net {
             config,
             #[cfg(windows)]
             worker_socket: None,
-            #[cfg(windows)]
             worker: None,
         })
     }
@@ -253,7 +256,10 @@ impl VirtioDevice for Net {
                 &self.cfg_backend,
             ) {
                 Ok(worker) => {
-                    worker.run();
+                    self.worker = Some(worker.run().map_err(|e| {
+                        error!("cannot start net worker: {e}");
+                        ActivateError::BadActivate
+                    })?);
                     self.device_state = DeviceState::Activated(mem, interrupt);
                     Ok(())
                 }
@@ -282,6 +288,9 @@ impl VirtioDevice for Net {
             self.device_state = DeviceState::Inactive;
             true
         }
+        // A Unix stream may still be partway through a frame after the worker stops.
+        #[cfg(unix)]
+        drop(self.worker.take());
         #[cfg(not(windows))]
         false
     }

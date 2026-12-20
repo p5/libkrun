@@ -109,6 +109,7 @@ impl<'a> TestWorker<'a> {
         let backend = Arc::new(Mutex::new(BackendState::default()));
         let interrupts = Arc::new(Interrupts::default());
         let worker = NetWorker {
+            stop: Arc::default(),
             rx_q: DeviceQueue::new(Queue::new(8), Arc::new(EventFd::new(EFD_NONBLOCK).unwrap())),
             tx_q: DeviceQueue::new(queue, Arc::new(EventFd::new(EFD_NONBLOCK).unwrap())),
             interrupt: InterruptTransport::from_handler(interrupts.clone()),
