@@ -1826,19 +1826,11 @@ impl BlockDevice {
 }
 
 #[cfg(feature = "blk")]
-impl sealed::Device for BlockDevice {}
-
-#[cfg_attr(feature = "ffi", ffier::export(cfg = "feature = \"blk\""))]
-#[cfg_attr(not(feature = "ffi"), cfg(feature = "blk"))]
-impl<'vmm> AttachDevice<'vmm> for BlockDevice {
-    #[cfg_attr(feature = "ffi", ffier(skip))]
-    fn attach(
-        self: Box<Self>,
-        ctx: &mut AttachContext<'_, 'vmm>,
-    ) -> Result<(), ConfigurationError> {
+impl BlockDevice {
+    pub(super) fn into_block(self) -> std::io::Result<devices::virtio::Block> {
         use devices::virtio::CacheType;
 
-        let block = devices::virtio::Block::new(
+        devices::virtio::Block::new(
             self.id,
             None,
             CacheType::auto(&self.disk_image_path),
@@ -1850,8 +1842,23 @@ impl<'vmm> AttachDevice<'vmm> for BlockDevice {
             self.parallel_reads,
             self.read_pool_size,
         )
-        .map_err(os_error("create the block device"))?;
+    }
+}
 
+#[cfg(feature = "blk")]
+impl sealed::Device for BlockDevice {}
+
+#[cfg_attr(feature = "ffi", ffier::export(cfg = "feature = \"blk\""))]
+#[cfg_attr(not(feature = "ffi"), cfg(feature = "blk"))]
+impl<'vmm> AttachDevice<'vmm> for BlockDevice {
+    #[cfg_attr(feature = "ffi", ffier(skip))]
+    fn attach(
+        self: Box<Self>,
+        ctx: &mut AttachContext<'_, 'vmm>,
+    ) -> Result<(), ConfigurationError> {
+        let block = self
+            .into_block()
+            .map_err(os_error("create the block device"))?;
         let inner = Arc::new(Mutex::new(block));
         ctx.register(inner)
     }
