@@ -1,3 +1,4 @@
+use crate::virtio::QueueWorker;
 use std::collections::HashMap;
 #[cfg(unix)]
 use std::ffi::OsStr;
@@ -11,6 +12,7 @@ use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, RwLock};
+use std::thread::JoinHandle;
 #[cfg(windows)]
 use utils::windows::RawFd;
 
@@ -184,11 +186,26 @@ pub struct VsockMuxer {
     interrupt: Option<InterruptTransport>,
     proxy_map: ProxyMap,
     reaper_sender: Option<Sender<ProxyKey>>,
+    worker: Option<QueueWorker>,
+    reaper: Option<JoinHandle<()>>,
     unix_ipc_port_map: Option<HashMap<u32, (PathBuf, bool)>>,
     tsi_flags: TsiFlags,
     rx_available_evt: EventFd,
     /// Optional cap on live proxies, guarding the VMM's file descriptors.
     proxy_limit: Option<usize>,
+}
+
+impl Drop for VsockMuxer {
+    fn drop(&mut self) {
+        // Both senders must close before the reaper can release its proxy map.
+        drop(self.worker.take());
+        drop(self.reaper_sender.take());
+        if let Some(reaper) = self.reaper.take()
+            && reaper.join().is_err()
+        {
+            error!("vsock reaper panicked");
+        }
+    }
 }
 
 impl VsockMuxer {
@@ -227,6 +244,8 @@ impl VsockMuxer {
             interrupt: None,
             proxy_map: Arc::new(RwLock::new(ProxyTable::default())),
             reaper_sender: None,
+            worker: None,
+            reaper: None,
             unix_ipc_port_map,
             tsi_flags,
             rx_available_evt: EventFd::new(utils::eventfd::EFD_NONBLOCK)
@@ -240,7 +259,7 @@ impl VsockMuxer {
         mem: GuestMemoryMmap,
         queue: Arc<Mutex<VirtQueue>>,
         interrupt: InterruptTransport,
-    ) {
+    ) -> std::io::Result<()> {
         self.queue = Some(queue.clone());
         self.mem = Some(mem.clone());
         self.interrupt = Some(interrupt.clone());
@@ -264,13 +283,14 @@ impl VsockMuxer {
             interrupt.clone(),
             sender.clone(),
             self.unix_ipc_port_map.clone().unwrap_or_default(),
-            self.rx_available_evt.try_clone().unwrap(),
+            self.rx_available_evt.try_clone()?,
         );
-        thread.run();
+        self.worker = Some(thread.run()?);
 
         self.reaper_sender = Some(sender);
         let reaper = ReaperThread::new(receiver, self.proxy_map.clone());
-        reaper.run();
+        self.reaper = Some(reaper.run()?);
+        Ok(())
     }
 
     pub(crate) fn has_pending_rx(&self) -> bool {

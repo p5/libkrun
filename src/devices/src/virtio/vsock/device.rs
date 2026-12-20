@@ -276,11 +276,16 @@ impl VirtioDevice for Vsock {
 
         self.queue_tx = Some(Arc::new(Mutex::new(tx_queue)));
         self.queue_rx = Some(Arc::new(Mutex::new(rx_queue)));
-        self.muxer.activate(
-            mem.clone(),
-            self.queue_rx.clone().unwrap(),
-            interrupt.clone(),
-        );
+        self.muxer
+            .activate(
+                mem.clone(),
+                self.queue_rx.clone().unwrap(),
+                interrupt.clone(),
+            )
+            .map_err(|e| {
+                error!("cannot start vsock worker: {e}");
+                ActivateError::BadActivate
+            })?;
 
         self.device_state = DeviceState::Activated(mem, interrupt);
 

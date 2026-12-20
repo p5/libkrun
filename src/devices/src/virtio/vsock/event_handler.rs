@@ -150,7 +150,13 @@ impl Subscriber for Vsock {
             }
             if raise_irq {
                 debug!("raising IRQ");
-                self.device_state.signal_used_queue();
+                // A TX request can also complete an RX buffer synchronously.
+                if source == txq {
+                    self.device_state
+                        .signal_used_queues(&[TXQ_INDEX, RXQ_INDEX]);
+                } else {
+                    self.device_state.signal_used_queue();
+                }
             }
         } else {
             warn!("The device is not yet activated. Spurious event received: {source:?}");

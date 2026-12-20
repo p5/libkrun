@@ -7,10 +7,8 @@
 
 use std::io;
 use std::sync::atomic::AtomicBool;
-#[cfg(all(unix, feature = "net"))]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
-#[cfg(all(unix, feature = "net"))]
 use std::thread::{self, JoinHandle};
 
 use super::{ActivateResult, Queue, device_status};
@@ -20,14 +18,12 @@ use utils::eventfd::{EFD_NONBLOCK, EventFd};
 use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
 use vm_memory::{GuestMemoryMmap, GuestMemoryRegion, GuestRegionMmap};
 
-#[cfg(all(unix, feature = "net"))]
 pub(crate) struct QueueWorker {
     stop: Arc<AtomicBool>,
     wake: Arc<EventFd>,
     thread: Option<JoinHandle<()>>,
 }
 
-#[cfg(all(unix, feature = "net"))]
 impl QueueWorker {
     pub(crate) fn spawn(
         name: &str,
@@ -44,7 +40,6 @@ impl QueueWorker {
     }
 }
 
-#[cfg(all(unix, feature = "net"))]
 impl Drop for QueueWorker {
     fn drop(&mut self) {
         // Workers can still hold borrowed DMA mappings while asleep in epoll.
@@ -108,7 +103,7 @@ pub(crate) enum InterruptType {
 
 pub(crate) trait InterruptHandler: Send + Sync {
     fn try_signal(&self, interrupt: InterruptType) -> Result<(), crate::Error>;
-    fn try_signal_queue(&self, _index: usize) -> Result<(), crate::Error> {
+    fn try_signal_queues(&self, _indices: &[usize]) -> Result<(), crate::Error> {
         self.try_signal(InterruptType::UsedQueue)
     }
 }
@@ -126,7 +121,7 @@ impl InterruptTransport {
     }
 
     pub fn try_signal_queue(&self, index: usize) -> Result<(), crate::Error> {
-        self.0.try_signal_queue(index)
+        self.0.try_signal_queues(&[index])
     }
 
     pub fn try_signal_config_change(&self) -> Result<(), crate::Error> {
@@ -362,11 +357,19 @@ pub enum DeviceState {
 
 impl DeviceState {
     pub fn signal_used_queue(&self) {
+        self.signal_used_queues(&[0]);
+    }
+
+    pub(crate) fn signal_used_queues(&self, indices: &[usize]) {
         match self {
             Self::Inactive => {
                 warn!("DeviceState::signal_used_queue() called, but device is not activated")
             }
-            Self::Activated(_, interrupt) => interrupt.signal_used_queue(),
+            Self::Activated(_, interrupt) => {
+                if let Err(e) = interrupt.0.try_signal_queues(indices) {
+                    warn!("Failed to signal used queues: {e:?}");
+                }
+            }
         }
     }
 }
@@ -554,16 +557,19 @@ mod queue_events {
     struct QueueInterrupt(Vec<Arc<EventFd>>);
 
     impl InterruptHandler for QueueInterrupt {
-        fn try_signal_queue(&self, index: usize) -> Result<(), Error> {
-            self.0
-                .get(index)
-                .ok_or(Error::SpuriousEvent)?
-                .write(1)
-                .map_err(Error::FailedSignalingUsedQueue)
+        fn try_signal_queues(&self, indices: &[usize]) -> Result<(), Error> {
+            for &index in indices {
+                self.0
+                    .get(index)
+                    .ok_or(Error::SpuriousEvent)?
+                    .write(1)
+                    .map_err(Error::FailedSignalingUsedQueue)?;
+            }
+            Ok(())
         }
         fn try_signal(&self, interrupt: InterruptType) -> Result<(), Error> {
             match interrupt {
-                InterruptType::UsedQueue => self.try_signal_queue(0),
+                InterruptType::UsedQueue => self.try_signal_queues(&[0]),
                 InterruptType::ConfigChange => Err(Error::SpuriousEvent),
             }
         }

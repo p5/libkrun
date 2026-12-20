@@ -1,9 +1,11 @@
+use crate::virtio::QueueWorker;
 use std::collections::{HashMap, HashSet};
+use std::io;
 #[cfg(unix)]
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
 #[cfg(windows)]
 use utils::windows::{AsRawFd, RawFd};
 
@@ -81,11 +83,15 @@ impl MuxerThread {
         }
     }
 
-    pub fn run(self) {
-        thread::Builder::new()
-            .name("vsock muxer".into())
-            .spawn(|| self.work())
-            .unwrap();
+    pub fn run(self) -> io::Result<QueueWorker> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(self.rx_available_evt.try_clone()?);
+        self.epoll.ctl(
+            ControlOperation::Add,
+            self.rx_available_evt.as_raw_fd(),
+            &EpollEvent::new(EventSet::IN, RX_AVAILABLE_TOKEN),
+        )?;
+        QueueWorker::spawn("vsock muxer", stop.clone(), wake, move || self.work(&stop))
     }
 
     fn drain_rxq(&self) -> bool {
@@ -283,18 +289,11 @@ impl MuxerThread {
         self.process_proxy_update(key, update, thread_rng);
     }
 
-    fn work(mut self) {
+    fn work(mut self, stop: &AtomicBool) {
         let mut thread_rng = rng();
         self.create_listening_ipc_sockets();
-        if let Err(e) = self.epoll.ctl(
-            ControlOperation::Add,
-            self.rx_available_evt.as_raw_fd(),
-            &EpollEvent::new(EventSet::IN, RX_AVAILABLE_TOKEN),
-        ) {
-            error!("failed to register the rx-available event: {e:?}");
-        }
         let mut epoll_events = vec![EpollEvent::new(EventSet::empty(), 0); 32];
-        loop {
+        while !stop.load(Ordering::Acquire) {
             if self.drain_rxq() {
                 self.interrupt.signal_used_queue();
             }
@@ -374,6 +373,15 @@ mod tests {
                 HashMap::new(),
                 EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap(),
             )
+        }
+
+        #[test]
+        fn stopping_muxer_releases_proxy_map() {
+            let proxies = Arc::new(RwLock::new(ProxyTable::default()));
+            let thread = muxer_thread(Arc::new(Mutex::new(MuxerRxQ::new())), proxies.clone());
+            let worker = thread.run().unwrap();
+            drop(worker);
+            assert_eq!(Arc::strong_count(&proxies), 1);
         }
 
         fn accept_update(fd: OwnedFd) -> ProxyUpdate {
