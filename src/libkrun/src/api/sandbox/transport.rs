@@ -58,7 +58,7 @@ const _: () = assert!(size_of::<AddDevice>() == 872);
 
 #[cfg(test)]
 impl AddDevice {
-    pub(super) fn check_buffer(&self, confidential: bool) {
+    pub(super) fn check_buffer(&self, confidential: bool) -> Option<(u64, u64)> {
         assert_eq!(self.features[4] & 2 != 0, confidential);
         assert_eq!(self.region_count, u32::from(confidential));
         assert_eq!(self.regions != 0, confidential);
@@ -67,8 +67,9 @@ impl AddDevice {
             let region = unsafe { &*(self.regions as *const SharedRegion) };
             assert_eq!(region.id, 2);
             assert_eq!(region.reserved, [0; 7]);
-            assert_ne!(region.addr, 0);
-            assert_eq!(region.size, 16 << 20);
+            Some((region.addr, region.size))
+        } else {
+            None
         }
     }
 }

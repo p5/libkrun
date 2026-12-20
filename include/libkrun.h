@@ -807,6 +807,14 @@ KrunNitroSandboxDeviceManager krun_nitro_sandbox_device_manager_new(void);
 typedef KrunNitroSandboxDeviceManager (*krun_nitro_sandbox_device_manager_new_fn)(void);
 
 /**
+ * Add a block device with a custom device memory buffer in confidential mode.
+ * Use `add` for the 16 MiB default. Building the VM rejects direct mode
+ * and sizes other than even values from 2 to 256 MiB.
+ */
+void krun_nitro_sandbox_device_manager_add_block_with_dmb(KrunNitroSandboxDeviceManager handle, KrunBlockDevice block /* consumed, also on failure */, uint32_t size_mib);
+typedef void (*krun_nitro_sandbox_device_manager_add_block_with_dmb_fn)(KrunNitroSandboxDeviceManager handle, KrunBlockDevice block /* consumed, also on failure */, uint32_t size_mib);
+
+/**
  * Maximum wait for all disks to negotiate after launch (default 60 s).
  * Zero disables the deadline.
  */

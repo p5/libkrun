@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::Read;
 use std::path::Path;
 
 pub(crate) use super::events::Timeouts;
 use super::{LOW_RAM_MAX_SIZE, Mode, Plan, validate_image};
-use crate::api::{BlockDevice, error::PayloadError};
+use crate::api::{BlockDevice, ConfigurationError, error::PayloadError};
 
 pub(crate) struct SandboxImage {
     bytes: Vec<u8>,
@@ -39,9 +39,32 @@ impl SandboxImage {
         Ok(Self { bytes, mode })
     }
 
-    pub(crate) fn build(self, cpus: u8, ram: u32, devices: SandboxDevices) -> io::Result<Sandbox> {
+    pub(crate) fn build(
+        self,
+        cpus: u8,
+        ram: u32,
+        devices: SandboxDevices,
+    ) -> Result<Sandbox, ConfigurationError> {
+        for block in &devices.blocks {
+            if let Some(size) = block.dmb_size_mib {
+                if self.mode == Mode::Direct {
+                    return Err(ConfigurationError::conflicting(
+                        "dmb_size_mib",
+                        "payload",
+                        "device memory buffers require a confidential sandbox",
+                    ));
+                }
+                if !(2..=256).contains(&size) || !size.is_multiple_of(2) {
+                    return Err(ConfigurationError::invalid_arg(
+                        "dmb_size_mib",
+                        "expected an even size from 2 to 256 MiB",
+                    ));
+                }
+            }
+        }
         Ok(Sandbox {
-            plan: Plan::for_ram(cpus, ram, self.bytes.len(), self.mode)?,
+            plan: Plan::for_ram(cpus, ram, self.bytes.len(), self.mode)
+                .map_err(|e| ConfigurationError::invalid_arg("ram_mib", e.to_string()))?,
             image: self.bytes,
             devices,
         })
@@ -54,9 +77,14 @@ pub(crate) struct Sandbox {
     pub(super) devices: SandboxDevices,
 }
 
+pub(crate) struct SandboxDevice<T> {
+    pub(crate) device: T,
+    pub(crate) dmb_size_mib: Option<u32>,
+}
+
 #[derive(Default)]
 pub struct SandboxDevices {
-    pub(crate) blocks: Vec<BlockDevice>,
+    pub(crate) blocks: Vec<SandboxDevice<BlockDevice>>,
     pub(crate) timeouts: Timeouts,
 }
 
@@ -66,6 +94,8 @@ mod tests {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::path::PathBuf;
 
+    use super::super::MIB;
+    use super::super::driver::tests::Recorder;
     use super::super::fixture;
     use super::*;
     use crate::api::{
@@ -119,6 +149,45 @@ mod tests {
             };
             let sandbox = image.build(1, 2, SandboxDevices::default()).unwrap();
             assert_eq!(sandbox.plan.mode, expected);
+        }
+    }
+
+    #[test]
+    fn buffer_sizes_require_confidential_mode_and_match_driver_limits() {
+        let (mut image, path) = file();
+        image.write_all(&fixture()).unwrap();
+        let build = |payload, size| {
+            let mut devices = NitroSandboxDeviceManager::new();
+            devices.add_block_with_dmb(
+                BlockDevice::new("data", &path, DiskFormat::Raw).unwrap(),
+                size,
+            );
+            let mut builder = VmmBuilder::new();
+            builder
+                .payload(payload)
+                .devices(devices)
+                .vcpus(1)
+                .unwrap()
+                .ram_mib(64)
+                .unwrap();
+            builder.build()
+        };
+        assert!(matches!(
+            build(Payload::load_eif(&path).unwrap(), 16),
+            Err(ConfigurationError::Conflicting(_))
+        ));
+        for size in [0, 1, 3, 255, 258, u32::MAX] {
+            assert!(matches!(
+                build(Payload::load_confidential_eif(&path).unwrap(), size),
+                Err(ConfigurationError::InvalidArg(_))
+            ));
+        }
+        for size in [2, 6, 256] {
+            let mut driver = Recorder::new(Mode::Confidential);
+            driver.launch(build(Payload::load_confidential_eif(&path).unwrap(), size).unwrap());
+            let buffers = driver.registered.take();
+            assert_eq!(buffers.len(), 1);
+            assert_eq!(buffers[0].1, u64::from(size) * MIB as u64);
         }
     }
 

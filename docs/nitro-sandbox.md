@@ -18,8 +18,14 @@ For confidential disks use a guest kernel with the virtio DMB patches
 (such as Amazon Linux 2023 kernel 6.18.65-135.196). The driver must report
 both `VIRTIO_F_IOMMU_PLATFORM` and `VIRTIO_F_DMB` in the negotiated features.
 The platform DMA bit alone does not establish that the guest uses DMB offsets.
-Reserve 16 MiB per disk from the parent's Nitro pool in addition to guest
+By default reserve 16 MiB per disk from the parent's Nitro pool in addition to guest
 RAM and the 2 MiB information page. Diskless guests allocate no DMBs.
+The Rust example uses the default. The C example overrides one disk's
+buffer size with 32 MiB. For the same override in Rust, replace
+`devices.add(disk)` with `devices.add_block_with_dmb(disk, 32)`.
+The builder accepts even sizes from 2 to 256 MiB and rejects explicit
+sizes in direct mode. In C, check the error from `krun_vmm_builder_build`.
+
 For guest attestation enable the NSM driver (`CONFIG_NSM`) and use
 `/dev/nsm` inside the guest. See the [security model](security-model.md).
 
@@ -142,7 +148,7 @@ bool configure_sandbox(KrunVmmBuilder builder, KrunError *error)
         return false;
     }
     KrunNitroSandboxDeviceManager devices = krun_nitro_sandbox_device_manager_new();
-    krun_nitro_sandbox_device_manager_add(devices, disk);
+    krun_nitro_sandbox_device_manager_add_block_with_dmb(devices, disk, 32);
     krun_vmm_builder_devices(builder, devices);
     krun_vmm_builder_payload(builder, payload);
     return true;

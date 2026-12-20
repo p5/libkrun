@@ -457,6 +457,19 @@ impl VmmHandle {
     )
 ))]
 impl<'vmm> Vmm<'vmm> {
+    #[cfg(all(
+        test,
+        feature = "aws-nitro-sandbox",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn into_sandbox(self) -> super::sandbox::config::Sandbox {
+        let VmmInner::NitroSandbox(sandbox) = self.inner else {
+            panic!("expected a Nitro Sandbox");
+        };
+        sandbox
+    }
+
     fn nitro(inner: VmmInner) -> Self {
         Self {
             connection: ControlConnection::new(),
@@ -685,9 +698,7 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
                     ));
                 }
             }
-            let sandbox = image
-                .build(vcpus_count, ram_mib, devices)
-                .map_err(|e| ConfigurationError::invalid_arg("ram_mib", e.to_string()))?;
+            let sandbox = image.build(vcpus_count, ram_mib, devices)?;
             return Ok(Vmm::nitro(VmmInner::NitroSandbox(sandbox)));
         }
         if devices.is_some() {

@@ -356,11 +356,11 @@ impl Machine {
     pub(super) fn allocate_buffers(
         &mut self,
         driver: &impl Driver,
-        count: usize,
+        sizes_mib: impl IntoIterator<Item = Option<u32>>,
     ) -> io::Result<()> {
         if let Some(buffers) = &mut self.buffers {
-            for _ in 0..count {
-                buffers.push(driver.allocate(16 * MIB, true)?);
+            for size in sizes_mib {
+                buffers.push(driver.allocate(size.unwrap_or(16) as usize * MIB, true)?);
             }
         }
         Ok(())
@@ -381,6 +381,7 @@ impl Machine {
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::fixture;
+    use super::super::transport::{Events, register};
     use super::*;
     use std::cell::RefCell;
     use std::io::Read;
@@ -402,6 +403,8 @@ pub(super) mod tests {
         fail: Option<usize>,
         peer: RefCell<Option<UnixStream>>,
         mappings: RefCell<Vec<File>>,
+        pub(crate) registered: RefCell<Vec<(u64, u64)>>,
+        stop_at_start: bool,
         offset: Option<u64>,
         confidential: bool,
     }
@@ -411,6 +414,14 @@ pub(super) mod tests {
                 confidential: mode == Mode::Confidential,
                 ..Self::default()
             }
+        }
+
+        #[cfg(feature = "aws-nitro-sandbox")]
+        pub(crate) fn launch(&mut self, vmm: crate::api::Vmm<'_>) {
+            self.stop_at_start = true;
+            let error = vmm.into_sandbox().run_with_driver(self).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::ECANCELED));
+            self.assert_released();
         }
 
         fn assert_released(&self) {
@@ -495,7 +506,9 @@ pub(super) mod tests {
                 Command::AddDevice(device) => {
                     assert_eq!((device.kind, device.queues), (2, 1));
                     assert_eq!(device.features[4] & 1, 1);
-                    device.check_buffer(self.confidential);
+                    if let Some(buffer) = device.check_buffer(self.confidential) {
+                        self.registered.borrow_mut().push(buffer);
+                    }
                     device.uid = 42;
                     device.vectors[0].msix_entry = 5;
                     device.vectors[0].doorbell = 9;
@@ -504,7 +517,12 @@ pub(super) mod tests {
                 Command::SetKick(kick) => assert_eq!((kick.uid, kick.vector), (42, 5)),
                 Command::SetCall(call) => assert_eq!((call.uid, call.vector), (42, 9)),
                 Command::SetInfoEvent(event) => assert_eq!(event.vector, 13),
-                Command::Start(start) => assert_eq!((start.flags, start.cid), (0, 0)),
+                Command::Start(start) => {
+                    assert_eq!((start.flags, start.cid), (0, 0));
+                    if self.stop_at_start {
+                        return Err(Error::from_raw_os_error(libc::ECANCELED));
+                    }
+                }
             }
             Ok(())
         }
@@ -609,13 +627,36 @@ pub(super) mod tests {
         let plan = Plan::for_ram(1, 2, image.len(), Mode::Confidential).unwrap();
         let driver = Recorder::new(plan.mode);
         let mut machine = Machine::prepare(&driver, &plan, &image).unwrap();
-        machine.allocate_buffers(&driver, 2).unwrap();
+        machine.allocate_buffers(&driver, [None, Some(6)]).unwrap();
         let first = machine.dma(0).buffer().unwrap();
         let second = machine.dma(1).buffer().unwrap();
         assert_eq!(first.len, 16 * MIB);
+        assert_eq!(second.len, 6 * MIB);
         assert_ne!(first.addr, second.addr);
         assert_ne!(first.addr, machine.ram[0].addr);
         assert_ne!(second.addr, machine.ram[0].addr);
+        for buffer in [first, second] {
+            register(
+                &driver,
+                &machine.vm,
+                1 << 32,
+                &[],
+                Events {
+                    kick: 10,
+                    call: 11,
+                    info: 12,
+                },
+                Some(buffer),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            *driver.registered.borrow(),
+            [
+                (first.addr as u64, (16 * MIB) as u64),
+                (second.addr as u64, (6 * MIB) as u64),
+            ]
+        );
         machine.start(&driver).unwrap();
         drop(machine);
         driver.assert_released();
@@ -625,14 +666,13 @@ pub(super) mod tests {
             ..Recorder::new(plan.mode)
         };
         let mut machine = Machine::prepare(&bad, &plan, &image).unwrap();
-        assert!(machine.allocate_buffers(&bad, 2).is_err());
+        assert!(machine.allocate_buffers(&bad, [None, Some(6)]).is_err());
         drop(machine);
         bad.assert_released();
     }
 
     #[test]
     fn register_before_boot() {
-        use super::super::transport::{Events, register};
         let image = fixture();
         let plan = Plan::new(2, 2, &image).unwrap();
         let driver = Recorder::default();

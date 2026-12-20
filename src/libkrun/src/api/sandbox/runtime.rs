@@ -20,18 +20,24 @@ use crate::api::BlockDevice;
 
 impl Sandbox {
     pub(crate) fn run(self) -> io::Result<i32> {
-        let driver = Linux::open("/dev/nitro_enclaves")?;
-        let mut machine = Machine::prepare(&driver, &self.plan, &self.image)?;
+        self.run_with_driver(&Linux::open("/dev/nitro_enclaves")?)
+    }
+
+    pub(super) fn run_with_driver(self, driver: &impl Driver) -> io::Result<i32> {
+        let mut machine = Machine::prepare(driver, &self.plan, &self.image)?;
         drop(self.image);
-        machine.allocate_buffers(&driver, self.devices.blocks.len())?;
+        machine.allocate_buffers(
+            driver,
+            self.devices.blocks.iter().map(|block| block.dmb_size_mib),
+        )?;
         let disks = self
             .devices
             .blocks
             .into_iter()
             .enumerate()
-            .map(|(index, device)| Disk::attach(device, &machine, &self.plan, &driver, index))
+            .map(|(index, entry)| Disk::attach(entry.device, &machine, &self.plan, driver, index))
             .collect::<io::Result<Vec<_>>>()?;
-        machine.start(&driver)?;
+        machine.start(driver)?;
         if let Err(error) = events::run(&machine, &self.plan, disks, self.devices.timeouts) {
             log::error!("Nitro Sandbox event loop failed: {error}");
             return Ok(1);
@@ -198,7 +204,7 @@ mod tests {
         let image = fixture();
         let plan = Plan::for_ram(2, 2, image.len(), mode).unwrap();
         let mut machine = Machine::prepare(&driver, &plan, &image).unwrap();
-        machine.allocate_buffers(&driver, 1).unwrap();
+        machine.allocate_buffers(&driver, [None]).unwrap();
         let path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
         let mut device = BlockDevice::new("data", &path, DiskFormat::Raw).unwrap();
         device.set_sync_mode(SyncMode::Full);

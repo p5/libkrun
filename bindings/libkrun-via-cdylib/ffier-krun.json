@@ -2066,6 +2066,31 @@
           "ffi_name": "krun_nitro_sandbox_device_manager_new"
         },
         {
+          "name": "add_block_with_dmb",
+          "doc": [
+            " Add a block device with a custom device memory buffer in confidential mode.",
+            " Use `add` for the 16 MiB default. Building the VM rejects direct mode",
+            " and sizes other than even values from 2 to 256 MiB."
+          ],
+          "receiver": "mut",
+          "params": [
+            {
+              "name": "block",
+              "param_kind": "regular",
+              "type": "BlockDevice"
+            },
+            {
+              "name": "size_mib",
+              "param_kind": "regular",
+              "type": "u32"
+            }
+          ],
+          "ret": {
+            "return_kind": "void"
+          },
+          "ffi_name": "krun_nitro_sandbox_device_manager_add_block_with_dmb"
+        },
+        {
           "name": "set_activation_timeout_ms",
           "doc": [
             " Maximum wait for all disks to negotiate after launch (default 60 s).",

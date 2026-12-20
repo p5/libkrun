@@ -3,7 +3,7 @@
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-use super::sandbox::config::{SandboxDevices, Timeouts};
+use super::sandbox::config::{SandboxDevice, SandboxDevices, Timeouts};
 use std::collections::HashMap;
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 use std::ffi::CString;
@@ -448,7 +448,7 @@ pub trait DeviceManager<'vmm>: sealed::Sealed + Send + 'vmm {
 ))]
 #[derive(Default)]
 pub struct NitroSandboxDeviceManager<'vmm> {
-    devices: Vec<Box<dyn AttachDevice<'vmm> + 'vmm>>,
+    devices: Vec<SandboxDevice<Box<dyn AttachDevice<'vmm> + 'vmm>>>,
     timeouts: Timeouts,
 }
 
@@ -471,6 +471,16 @@ pub struct NitroSandboxDeviceManager<'vmm> {
 impl<'vmm> NitroSandboxDeviceManager<'vmm> {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Add a block device with a custom device memory buffer in confidential mode.
+    /// Use `add` for the 16 MiB default. Building the VM rejects direct mode
+    /// and sizes other than even values from 2 to 256 MiB.
+    pub fn add_block_with_dmb(&mut self, block: BlockDevice, size_mib: u32) {
+        self.devices.push(SandboxDevice {
+            device: Box::new(block),
+            dmb_size_mib: Some(size_mib),
+        });
     }
 
     /// Maximum wait for all disks to negotiate after launch (default 60 s).
@@ -502,7 +512,10 @@ impl<'vmm> NitroSandboxDeviceManager<'vmm> {
 )]
 impl<'vmm> DeviceManager<'vmm> for NitroSandboxDeviceManager<'vmm> {
     fn add(&mut self, device: impl AttachDevice<'vmm>) {
-        self.devices.push(Box::new(device));
+        self.devices.push(SandboxDevice {
+            device: Box::new(device),
+            dmb_size_mib: None,
+        });
     }
 }
 
@@ -516,8 +529,13 @@ impl sealed::Sealed for NitroSandboxDeviceManager<'_> {
         let blocks = self
             .devices
             .drain(..)
-            .map(|device| device.into_sandbox_block())
-            .collect::<Result<_, _>>()?;
+            .map(|entry| {
+                Ok(SandboxDevice {
+                    device: entry.device.into_sandbox_block()?,
+                    dmb_size_mib: entry.dmb_size_mib,
+                })
+            })
+            .collect::<Result<_, ConfigurationError>>()?;
         Ok(Some(SandboxDevices {
             blocks,
             timeouts: std::mem::take(&mut self.timeouts),
