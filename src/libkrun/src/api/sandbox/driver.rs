@@ -10,6 +10,7 @@ use std::ptr;
 use std::thread::sleep;
 use std::time::Duration;
 
+use super::transport::{AddDevice, InfoEvent, Notification};
 use super::{MIB, PCIE_VIRTIO, Plan, invalid};
 
 const ALIGN: usize = 2 * MIB;
@@ -64,6 +65,10 @@ pub(super) enum Command<'a> {
     GetImageLoad(&'a mut ImageLoad),
     SetMemory(&'a mut MemoryRegion),
     Start(&'a mut Start),
+    AddDevice(&'a mut AddDevice),
+    SetKick(&'a mut Notification),
+    SetCall(&'a mut Notification),
+    SetInfoEvent(&'a mut InfoEvent),
 }
 
 struct Request<'a> {
@@ -89,6 +94,10 @@ impl Command<'_> {
             Self::GetImageLoad(load) => request(RW, 0x22, *load),
             Self::SetMemory(region) => request(WRITE, 0x23, *region),
             Self::Start(start) => request(RW, 0x24, *start),
+            Self::AddDevice(device) => request(RW, 0x26, *device),
+            Self::SetKick(kick) => request(WRITE, 0x28, *kick),
+            Self::SetCall(call) => request(WRITE, 0x27, *call),
+            Self::SetInfoEvent(event) => request(WRITE, 0x2b, *event),
         }
     }
 }
@@ -428,6 +437,17 @@ mod tests {
                     assert_ne!(region.addr, 0);
                     assert!(region.size.is_multiple_of(ALIGN as u64));
                 }
+                Command::AddDevice(device) => {
+                    assert_eq!((device.kind, device.queues), (2, 1));
+                    assert_eq!(device.features[4] & 1, 1);
+                    device.uid = 42;
+                    device.vectors[0].msix_entry = 5;
+                    device.vectors[0].doorbell = 9;
+                    device.info_vector = 13;
+                }
+                Command::SetKick(kick) => assert_eq!((kick.uid, kick.vector), (42, 5)),
+                Command::SetCall(call) => assert_eq!((call.uid, call.vector), (42, 9)),
+                Command::SetInfoEvent(event) => assert_eq!(event.vector, 13),
                 Command::Start(start) => assert_eq!((start.flags, start.cid), (0, 0)),
             }
             Ok(())
@@ -525,5 +545,39 @@ mod tests {
             bad.assert_released();
             assert_eq!(*bad.calls.borrow(), expected[..i]);
         }
+    }
+
+    #[test]
+    fn register_before_boot() {
+        use super::super::transport::{Events, register};
+        let image = fixture();
+        let plan = Plan::new(2, 2, &image).unwrap();
+        let driver = Recorder::default();
+        let machine = Machine::prepare(&driver, &plan, &image).unwrap();
+        let events = || Events {
+            kick: 10,
+            call: 11,
+            info: 12,
+        };
+        assert!(register(&driver, &machine.vm, 1 << 32, &[0; 257], events()).is_err());
+        assert_eq!(
+            register(&driver, &machine.vm, 1 << 32, &[0; 57], events()).unwrap(),
+            42
+        );
+        machine.start(&driver).unwrap();
+        for step in 10..=13 {
+            let bad = Recorder {
+                fail: Some(step),
+                ..Default::default()
+            };
+            let vm = Machine::prepare(&bad, &plan, &image).unwrap();
+            assert!(register(&bad, &vm.vm, 1 << 32, &[0; 57], events()).is_err());
+            drop(vm);
+            bad.assert_released();
+        }
+        assert_eq!(
+            driver.calls.borrow()[9..],
+            [0xc368ae26, 0x4010ae28, 0x4010ae27, 0x4008ae2b, 0xc010ae24]
+        );
     }
 }

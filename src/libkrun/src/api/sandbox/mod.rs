@@ -2,6 +2,7 @@
 //! Direct-mode Nitro Sandboxes on Linux x86_64.
 
 mod driver;
+mod transport;
 use std::io::{self, Error, ErrorKind};
 
 const MIB: usize = 1 << 20;
