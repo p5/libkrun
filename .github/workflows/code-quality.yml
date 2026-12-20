@@ -49,6 +49,9 @@ jobs:
       - name: Clippy (aws-nitro-sandbox)
         run: cargo clippy --locked -p libkrun --features aws-nitro-sandbox --tests -- -D warnings
 
+      - name: Clippy (aws-nitro-sandbox) with networking and FFI
+        run: cargo clippy --locked -p libkrun --features aws-nitro-sandbox,net,ffi --tests -- -D warnings
+
   code-quality-linux-aarch64:
     name: libkrun (Linux aarch64)
     runs-on: ubuntu-26.04-arm
@@ -69,6 +72,9 @@ jobs:
 
       - name: Clippy (aws-nitro-sandbox)
         run: cargo clippy --locked -p libkrun --features aws-nitro-sandbox --tests -- -D warnings
+
+      - name: Clippy (aws-nitro-sandbox) with networking and FFI
+        run: cargo clippy --locked -p libkrun --features aws-nitro-sandbox,net,ffi --tests -- -D warnings
 
   code-quality-macos:
     name: libkrun (macOS aarch64)

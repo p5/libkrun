@@ -30,6 +30,9 @@ jobs:
       - name: Nitro Sandbox unit tests
         run: cargo test --locked -p libkrun --features aws-nitro-sandbox --lib api::sandbox
 
+      - name: Nitro Sandbox unit tests with networking and FFI
+        run: cargo test --locked -p libkrun --features aws-nitro-sandbox,net,ffi --lib api::sandbox
+
       - name: Guest init unit tests
         run: cargo test --locked --manifest-path init/init-binary/Cargo.toml
 
@@ -53,6 +56,9 @@ jobs:
 
       - name: Nitro Sandbox unit tests
         run: cargo test --locked -p libkrun --features aws-nitro-sandbox --lib api::sandbox
+
+      - name: Nitro Sandbox unit tests with networking and FFI
+        run: cargo test --locked -p libkrun --features aws-nitro-sandbox,net,ffi --lib api::sandbox
 
       - name: Guest init unit tests
         run: cargo test --locked --manifest-path init/init-binary/Cargo.toml

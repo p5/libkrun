@@ -10,7 +10,7 @@ use vm_memory::{GuestAddress, GuestMemoryMmap, GuestRegionMmap, mmap::MmapRegion
 
 use super::{
     Plan,
-    config::Sandbox,
+    config::{Backend, Sandbox},
     driver::{Dma, Driver, Linux, Machine, Mapping},
     events::{self, Workspace},
     invalid,
@@ -27,16 +27,20 @@ impl Sandbox {
         drop(self.image);
         machine.allocate_buffers(
             driver,
-            self.devices.blocks.iter().map(|block| block.dmb_size_mib),
+            self.devices.entries.iter().map(|entry| entry.dmb_size_mib),
         )?;
-        let disks = self
+        let devices = self
             .devices
-            .blocks
+            .entries
             .into_iter()
             .enumerate()
             .map(|(index, entry)| {
                 Attached::attach(
-                    Arc::new(Mutex::new(entry.device.into_block()?)),
+                    match entry.device {
+                        Backend::Block(block) => Arc::new(Mutex::new(block.into_block()?)),
+                        #[cfg(feature = "net")]
+                        Backend::Net(net) => net.inner,
+                    },
                     &machine,
                     &self.plan,
                     driver,
@@ -45,7 +49,7 @@ impl Sandbox {
             })
             .collect::<io::Result<Vec<_>>>()?;
         machine.start(driver)?;
-        if let Err(error) = events::run(&machine, &self.plan, disks, self.devices.timeouts) {
+        if let Err(error) = events::run(&machine, &self.plan, devices, self.devices.timeouts) {
             log::error!("Nitro Sandbox event loop failed: {error}");
             return Ok(1);
         }
@@ -295,6 +299,78 @@ mod tests {
             assert_eq!(mem[32768], 0);
         } else {
             assert_eq!(&mem[20480..20992], &[0x5a; 512]);
+        }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn network_uses_distinct_rx_and_tx_vectors() {
+        use crate::api::{NetDevice, NetFlags};
+        use std::os::unix::net::UnixDatagram;
+        use std::time::Duration;
+        for mode in [Mode::Direct, Mode::Confidential] {
+            let driver = Recorder::new(mode);
+            let image = fixture();
+            let plan = Plan::for_ram(1, 2, image.len(), mode).unwrap();
+            let mut machine = Machine::prepare(&driver, &plan, &image).unwrap();
+            machine.allocate_buffers(&driver, [Some(2)]).unwrap();
+            let (fd, peer) = UnixDatagram::pair().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let net = NetDevice::new_unixgram_fd(
+                "net",
+                fd.into(),
+                [2, 0, 0, 0, 0, 1],
+                0,
+                NetFlags::empty(),
+            )
+            .unwrap();
+            let mut device = Attached::attach(net.inner, &machine, &plan, &driver, 0).unwrap();
+            let (ram, base) = match device.dma {
+                Dma::Direct(regions) => (&regions[0], plan.regions[0].base as u64),
+                Dma::Buffer(buffer) => (buffer, 0),
+            };
+            // Publish both queues before the worker obtains access to the mapping.
+            let mem = unsafe { slice::from_raw_parts_mut(ram.addr, ram.len) };
+            let queues = (0..2)
+                .map(|i| {
+                    let off = 4096 + i * 4096;
+                    let addr = base + off as u64;
+                    mem[off..off + 8].copy_from_slice(&(addr + 1024).to_le_bytes());
+                    mem[off + 8] = 76;
+                    mem[off + 12] = if i == 0 { 2 } else { 0 };
+                    mem[off + 258] = 1;
+                    transport::QueueLayout {
+                        size: 8,
+                        desc: addr,
+                        avail: addr + 256,
+                        used: addr + 512,
+                    }
+                })
+                .collect();
+            mem[8192 + 1036..8192 + 1100].fill(0x55);
+            device
+                .activate(&Ready {
+                    reset: 0,
+                    features: 1 << 32,
+                    queues,
+                })
+                .unwrap();
+            let mut packet = [0; 64];
+            assert_eq!(peer.recv(&mut packet).unwrap(), 64);
+            assert_eq!(packet, [0x55; 64]);
+            peer.send(&[0xaa; 64]).unwrap();
+            for call in &device.calls {
+                let mut fd = libc::pollfd {
+                    fd: call.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                assert_eq!(unsafe { libc::poll(&mut fd, 1, 5000) }, 1);
+                assert_eq!(call.read().unwrap(), 1);
+            }
+            drop(device);
+            let mem = unsafe { slice::from_raw_parts(ram.addr, ram.len) };
+            assert_eq!(&mem[4096 + 1036..4096 + 1100], &[0xaa; 64]);
         }
     }
 

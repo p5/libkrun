@@ -2091,9 +2091,36 @@
           "ffi_name": "krun_nitro_sandbox_device_manager_add_block_with_dmb"
         },
         {
+          "name": "add_net_with_dmb",
+          "doc": [
+            " Add a network interface with a custom device memory buffer in confidential mode."
+          ],
+          "receiver": "mut",
+          "params": [
+            {
+              "name": "net",
+              "param_kind": "regular",
+              "type": "NetDevice"
+            },
+            {
+              "name": "size_mib",
+              "param_kind": "regular",
+              "type": "u32"
+            }
+          ],
+          "ret": {
+            "return_kind": "void"
+          },
+          "ffi_name": "krun_nitro_sandbox_device_manager_add_net_with_dmb",
+          "cfg": {
+            "kind": "feature",
+            "value": "net"
+          }
+        },
+        {
           "name": "set_activation_timeout_ms",
           "doc": [
-            " Maximum wait for all disks to negotiate after launch (default 60 s).",
+            " Maximum wait for all devices to negotiate after launch (default 60 s).",
             " Zero disables the deadline."
           ],
           "receiver": "mut",
@@ -2112,7 +2139,7 @@
         {
           "name": "set_poweroff_timeout_ms",
           "doc": [
-            " Maximum wait for termination after a disk reset (default 5 s).",
+            " Maximum wait for termination after a device reset (default 5 s).",
             " Zero rejects a reset immediately."
           ],
           "receiver": "mut",

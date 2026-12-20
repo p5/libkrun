@@ -1,7 +1,7 @@
 # Nitro Sandbox backend
 
 The Nitro Sandbox backend runs a prebuilt EIF on Linux x86_64 and aarch64
-with dedicated or shared CPUs, static memory on node zero and optional disks. It is
+with dedicated or shared CPUs, static memory on node zero and optional virtio devices. It is
 separate from the classic `aws-nitro` payload and its vsock application launcher.
 
 ## Choosing an isolation mode
@@ -12,14 +12,15 @@ The backend never retries a confidential launch in direct mode.
 | Mode | Rust | C | Parent access |
 | --- | --- | --- | --- |
 | Direct | `Payload::load_eif` | `krun_payload_load_eif` | The parent can read and modify guest RAM. No attestation. |
-| Confidential | `Payload::load_confidential_eif` | `krun_payload_load_confidential_eif` | Each disk uses a separate shared device memory buffer (DMB). Guest RAM is private after donation. |
+| Confidential | `Payload::load_confidential_eif` | `krun_payload_load_confidential_eif` | Each device uses a separate shared device memory buffer (DMB). Guest RAM is private after donation. |
 
-For confidential disks use a guest kernel with the virtio DMB patches
+For confidential virtio devices use a guest kernel with the virtio DMB patches
 (such as Amazon Linux 2023 kernel 6.18.65-135.196). The driver must report
 both `VIRTIO_F_IOMMU_PLATFORM` and `VIRTIO_F_DMB` in the negotiated features.
 The platform DMA bit alone does not establish that the guest uses DMB offsets.
-By default reserve 16 MiB per disk from the parent's Nitro pool in addition to guest
-RAM and the 2 MiB information page. Diskless guests allocate no DMBs.
+By default reserve 16 MiB per attached virtio device from the parent's Nitro pool
+in addition to guest RAM and the 2 MiB information page. A sandbox with no
+attached devices allocates no DMBs.
 The Rust example uses the default. The C example overrides one disk's
 buffer size with 32 MiB. For the same override in Rust, replace
 `devices.add(disk)` with `devices.add_block_with_dmb(disk, 32)`.
@@ -30,8 +31,7 @@ For guest attestation enable the NSM driver (`CONFIG_NSM`) and use
 `/dev/nsm` inside the guest. See the [security model](security-model.md).
 
 Use disposable test images on a sandbox-capable EC2 parent.
-Serial console capture, network devices, snapshots,
-pause/resume, live reset and hotplug are unsupported.
+Snapshots, pause/resume, live reset and hotplug are unsupported.
 
 ## Parent driver
 
@@ -45,7 +45,7 @@ VM creation.
 ## Choosing a feature
 
 Use `AWS_NITRO_SANDBOX=1` (Cargo feature `aws-nitro-sandbox`) to boot your own
-EIF with optional virtio-blk storage. This enables `blk` automatically.
+EIF with optional virtio devices. This enables `blk` automatically.
 Use `AWS_NITRO=1` (Cargo features `aws-nitro,net`) for the classic
 Nitro Enclaves application launcher. Each payload has its own launch path.
 The sandbox backend needs no classic enclave launcher or guest agent.
@@ -93,8 +93,8 @@ With dedicated CPUs the VM creation flags are `0x0242` for direct mode
 and `0x0240` for confidential mode. Debug mode is disabled.
 
 The payload owns a copy of the EIF. The builder checks RAM fit, device types
-and incompatible options. Omit `.devices(...)` for a diskless boot. Call
-`devices.add(...)` for each disk. Each disk has its own single queue.
+and incompatible options. Omit `.devices(...)` to boot without devices.
+Call `devices.add(...)` for each device in registration order.
 
 ## CPU overcommit
 
@@ -109,6 +109,19 @@ Build the EIF with bit 11 (`0x0800`) added to the flags above, giving
 in either direction. The backend requests the same bit at VM creation
 and requires driver support. CPU overcommit does not change the memory
 reservation. Configure additional sandbox slots on the parent as needed.
+
+## Networking
+
+Build with `AWS_NITRO_SANDBOX=1 NET=1`. Add a standard `NetDevice` to the
+sandbox manager with `devices.add(net)`. The guest needs virtio-net and
+virtio PCI support. The parent can supply a TAP interface or a Unix
+datagram or stream socket using the existing [network backends](networking.md).
+The caller configures routing and filtering on the parent.
+
+Confidential guests need a DMB-aware driver. Each interface uses its own
+16 MiB buffer by default. Use `devices.add_net_with_dmb(net, size_mib)`
+to override it with the same limits as a disk. Traffic is visible to the
+parent in both modes.
 
 ## Storage and lifecycle
 
@@ -125,9 +138,9 @@ mode. Direct I/O depends on the backing filesystem. The default sync mode
 honors flushes. `SyncMode::None` disables flush support and can lose data.
 Have guests sync and unmount disks before shutdown.
 
-The activation deadline covers all attached disks and defaults to 60 seconds
+The activation deadline covers all attached devices and defaults to 60 seconds
 after VM start. `set_activation_timeout_ms(0)` disables that deadline.
-Termination before all disks have negotiated is an error. Linux resets
+Termination before all devices have negotiated is an error. Linux resets
 devices individually at poweroff. The backend stops each reset worker and
 allows the remaining disks to flush. `set_poweroff_timeout_ms` sets the grace
 period from the first reset, defaulting to five seconds. Zero rejects a reset
@@ -182,7 +195,7 @@ On failure, inspect the error and release it with `krun_error_destroy`.
    duplicate signals, reset and early termination. This excludes the builder
    and actual libkrun device worker.
 2. With the full workspace dependencies available, run
-   `cargo test --offline -p libkrun --features aws-nitro-sandbox api::sandbox`
+   `cargo test --offline -p libkrun --features aws-nitro-sandbox,net,ffi --lib api::sandbox`
    and `cargo test --offline -p krun-devices --features blk queue_events`.
    The API tests cover payload validation, manager selection and disk formats.
    The runtime test submits a write and flush to the same block worker,
@@ -197,8 +210,11 @@ On failure, inspect the error and release it with `krun_error_destroy`.
    Have guest B verify it after reattaching the disk. Check a fresh disk as
    a negative control. Compare resource counters after repeated launches,
    startup failures and forced stops. In confidential mode check that the
-   guest binds a DMB per disk and can request an NSM attestation document.
+   guest binds a DMB per device and can request an NSM attestation document.
    Verify the document and expected EIF measurements outside the parent.
+   In both modes exchange frames in both directions over a TAP interface or
+   a Unix socket. Check that the guest reports the expected DMB size for
+   each confidential interface and that the parent recovers the memory.
    In direct mode check that the guest has no NSM. Treat an exit code alone as inconclusive.
 
 ## Firecracker reference

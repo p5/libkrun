@@ -6,6 +6,8 @@ use std::path::Path;
 
 pub(crate) use super::events::Timeouts;
 use super::{CPU_OVERCOMMIT, LOW_RAM_MAX_SIZE, Mode, Plan, image_flags, validate_image};
+#[cfg(feature = "net")]
+use crate::api::NetDevice;
 use crate::api::{BlockDevice, ConfigurationError, error::PayloadError};
 
 pub(crate) struct SandboxImage {
@@ -54,8 +56,8 @@ impl SandboxImage {
                 "CPU overcommit must match the EIF flags",
             ));
         }
-        for block in &devices.blocks {
-            if let Some(size) = block.dmb_size_mib {
+        for entry in &devices.entries {
+            if let Some(size) = entry.dmb_size_mib {
                 if self.mode == Mode::Direct {
                     return Err(ConfigurationError::conflicting(
                         "dmb_size_mib",
@@ -91,9 +93,15 @@ pub(crate) struct SandboxDevice<T> {
     pub(crate) dmb_size_mib: Option<u32>,
 }
 
+pub enum Backend {
+    Block(BlockDevice),
+    #[cfg(feature = "net")]
+    Net(NetDevice),
+}
+
 #[derive(Default)]
 pub struct SandboxDevices {
-    pub(crate) blocks: Vec<SandboxDevice<BlockDevice>>,
+    pub(crate) entries: Vec<SandboxDevice<Backend>>,
     pub(crate) timeouts: Timeouts,
 }
 
@@ -236,6 +244,36 @@ mod tests {
             assert_eq!(buffers.len(), 1);
             assert_eq!(buffers[0].1, u64::from(size) * MIB as u64);
         }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn network_buffers_follow_the_same_rules_as_disks() {
+        use crate::api::NetDevice;
+        let (mut image, path) = file();
+        image.write_all(&fixture()).unwrap();
+        let build = |payload, size| {
+            let mut devices = NitroSandboxDeviceManager::new();
+            let net = NetDevice::new_tap("net", "tap0", [2, 0, 0, 0, 0, 1], 0).unwrap();
+            if let Some(size) = size {
+                devices.add_net_with_dmb(net, size);
+            } else {
+                devices.add(net);
+            }
+            let mut builder = VmmBuilder::new();
+            builder
+                .payload(payload)
+                .devices(devices)
+                .vcpus(1)
+                .unwrap()
+                .ram_mib(256)
+                .unwrap();
+            builder.build()
+        };
+        assert!(build(Payload::load_eif(&path).unwrap(), None).is_ok());
+        assert!(build(Payload::load_eif(&path).unwrap(), Some(6)).is_err());
+        assert!(build(Payload::load_confidential_eif(&path).unwrap(), Some(6)).is_ok());
+        assert!(build(Payload::load_confidential_eif(&path).unwrap(), Some(3)).is_err());
     }
 
     #[test]

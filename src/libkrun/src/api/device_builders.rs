@@ -3,7 +3,7 @@
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-use super::sandbox::config::{SandboxDevice, SandboxDevices, Timeouts};
+use super::sandbox::config::{Backend, SandboxDevice, SandboxDevices, Timeouts};
 use std::collections::HashMap;
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 use std::ffi::CString;
@@ -382,10 +382,10 @@ mod sealed {
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        fn into_sandbox_block(self: Box<Self>) -> Result<super::BlockDevice, ConfigurationError> {
+        fn into_sandbox_device(self: Box<Self>) -> Result<super::Backend, ConfigurationError> {
             Err(ConfigurationError::invalid_arg(
                 "devices",
-                "Nitro Sandboxes support block devices only",
+                "unsupported Nitro Sandbox device",
             ))
         }
     }
@@ -439,7 +439,7 @@ pub trait DeviceManager<'vmm>: sealed::Sealed + Send + 'vmm {
 }
 
 /// Virtio devices served by the parent of a Nitro Sandbox.
-/// Add block devices in registration order. Unsupported device types
+/// Add devices in registration order. Unsupported device types
 /// are rejected when building the VM.
 #[cfg(all(
     feature = "aws-nitro-sandbox",
@@ -483,13 +483,22 @@ impl<'vmm> NitroSandboxDeviceManager<'vmm> {
         });
     }
 
-    /// Maximum wait for all disks to negotiate after launch (default 60 s).
+    /// Add a network interface with a custom device memory buffer in confidential mode.
+    #[cfg(feature = "net")]
+    pub fn add_net_with_dmb(&mut self, net: NetDevice, size_mib: u32) {
+        self.devices.push(SandboxDevice {
+            device: Box::new(net),
+            dmb_size_mib: Some(size_mib),
+        });
+    }
+
+    /// Maximum wait for all devices to negotiate after launch (default 60 s).
     /// Zero disables the deadline.
     pub fn set_activation_timeout_ms(&mut self, ms: u32) {
         self.timeouts.activation = (ms != 0).then(|| Duration::from_millis(ms.into()));
     }
 
-    /// Maximum wait for termination after a disk reset (default 5 s).
+    /// Maximum wait for termination after a device reset (default 5 s).
     /// Zero rejects a reset immediately.
     pub fn set_poweroff_timeout_ms(&mut self, ms: u32) {
         self.timeouts.poweroff = Duration::from_millis(ms.into());
@@ -526,18 +535,18 @@ impl<'vmm> DeviceManager<'vmm> for NitroSandboxDeviceManager<'vmm> {
 ))]
 impl sealed::Sealed for NitroSandboxDeviceManager<'_> {
     fn take_sandbox_devices(&mut self) -> Result<Option<SandboxDevices>, ConfigurationError> {
-        let blocks = self
+        let entries = self
             .devices
             .drain(..)
             .map(|entry| {
                 Ok(SandboxDevice {
-                    device: entry.device.into_sandbox_block()?,
+                    device: entry.device.into_sandbox_device()?,
                     dmb_size_mib: entry.dmb_size_mib,
                 })
             })
             .collect::<Result<_, ConfigurationError>>()?;
         Ok(Some(SandboxDevices {
-            blocks,
+            entries,
             timeouts: std::mem::take(&mut self.timeouts),
         }))
     }
@@ -2010,8 +2019,8 @@ impl sealed::Device for BlockDevice {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    fn into_sandbox_block(self: Box<Self>) -> Result<BlockDevice, ConfigurationError> {
-        Ok(*self)
+    fn into_sandbox_device(self: Box<Self>) -> Result<Backend, ConfigurationError> {
+        Ok(Backend::Block(*self))
     }
 }
 
@@ -2233,7 +2242,16 @@ impl NetDevice {
 }
 
 #[cfg(feature = "net")]
-impl sealed::Device for NetDevice {}
+impl sealed::Device for NetDevice {
+    #[cfg(all(
+        feature = "aws-nitro-sandbox",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn into_sandbox_device(self: Box<Self>) -> Result<Backend, ConfigurationError> {
+        Ok(Backend::Net(*self))
+    }
+}
 
 #[cfg_attr(feature = "ffi", ffier::export(cfg = "feature = \"net\""))]
 #[cfg_attr(not(feature = "ffi"), cfg(feature = "net"))]

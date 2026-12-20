@@ -383,7 +383,7 @@ pub(super) mod tests {
     use super::super::fixture;
     use super::super::transport::{Events, register};
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::io::Read;
     use std::os::unix::net::UnixStream;
     use std::slice;
@@ -400,6 +400,7 @@ pub(super) mod tests {
     #[derive(Default)]
     pub(crate) struct Recorder {
         calls: RefCell<Vec<u32>>,
+        vector: Cell<u16>,
         fail: Option<usize>,
         peer: RefCell<Option<UnixStream>>,
         mappings: RefCell<Vec<File>>,
@@ -507,18 +508,26 @@ pub(super) mod tests {
                     assert!(region.size.is_multiple_of(ALIGN as u64));
                 }
                 Command::AddDevice(device) => {
-                    assert_eq!((device.kind, device.queues), (2, 1));
+                    assert!(matches!((device.kind, device.queues), (2, 1) | (1, 2)));
                     assert_eq!(device.features[4] & 1, 1);
                     if let Some(buffer) = device.check_buffer(self.confidential) {
                         self.registered.borrow_mut().push(buffer);
                     }
                     device.uid = 42;
-                    device.vectors[0].msix_entry = 5;
-                    device.vectors[0].doorbell = 9;
+                    self.vector.set(0);
+                    for i in 0..device.queues as usize {
+                        device.vectors[i].msix_entry = 5 + i as u16;
+                        device.vectors[i].doorbell = 9 + i as u16;
+                    }
                     device.info_vector = 13;
                 }
-                Command::SetKick(kick) => assert_eq!((kick.uid, kick.vector), (42, 5)),
-                Command::SetCall(call) => assert_eq!((call.uid, call.vector), (42, 9)),
+                Command::SetKick(kick) => {
+                    assert_eq!((kick.uid, kick.vector), (42, 5 + self.vector.get()))
+                }
+                Command::SetCall(call) => {
+                    assert_eq!((call.uid, call.vector), (42, 9 + self.vector.get()));
+                    self.vector.set(self.vector.get() + 1);
+                }
                 Command::SetInfoEvent(event) => assert_eq!(event.vector, 13),
                 Command::Start(start) => {
                     assert_eq!((start.flags, start.cid), (0, 0));
