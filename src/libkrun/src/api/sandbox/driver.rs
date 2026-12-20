@@ -580,4 +580,44 @@ mod tests {
             [0xc368ae26, 0x4010ae28, 0x4010ae27, 0x4008ae2b, 0xc010ae24]
         );
     }
+    #[test]
+    fn termination_before_activation_is_an_error() {
+        use super::super::events::{Timeouts, Workspace, run};
+        use super::super::transport::Ready;
+        use std::os::fd::RawFd;
+        use std::os::unix::net::UnixStream;
+        struct Waiting;
+        impl Workspace for Waiting {
+            fn event(&self) -> RawFd {
+                -1
+            }
+            fn negotiation(&self) -> (u64, u64, u16) {
+                unreachable!()
+            }
+            fn activate(&mut self, _: &Ready) -> io::Result<()> {
+                unreachable!()
+            }
+            fn drain(&self) -> io::Result<()> {
+                unreachable!()
+            }
+        }
+        let image = fixture();
+        let plan = Plan::new(2, 2, &image).unwrap();
+        let mut machine = Machine::prepare(&Recorder::default(), &plan, &image).unwrap();
+        let (read, write) = UnixStream::pair().unwrap();
+        machine.vm = read.into();
+        let timeouts = Timeouts {
+            activation: Some(Duration::ZERO),
+            ..Timeouts::default()
+        };
+        assert_eq!(
+            run(&machine, &plan, vec![Waiting], timeouts)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        drop(write);
+        run(&machine, &plan, Vec::<Waiting>::new(), Timeouts::default()).unwrap();
+        assert!(run(&machine, &plan, vec![Waiting, Waiting], Timeouts::default()).is_err());
+    }
 }
