@@ -1,4 +1,10 @@
 use std::marker::PhantomData;
+#[cfg(all(
+    feature = "aws-nitro-sandbox",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use std::os::fd::OwnedFd;
 #[cfg(not(target_os = "windows"))]
 use std::os::fd::{AsRawFd, BorrowedFd};
 #[cfg(target_os = "windows")]
@@ -56,6 +62,12 @@ pub struct VmmBuilder<'vmm> {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     nitro_cpu_overcommit: bool,
+    #[cfg(all(
+        feature = "aws-nitro-sandbox",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    nitro_debug_console: Option<OwnedFd>,
     ram_mib: Option<u32>,
     payload: Option<Payload>,
     device_manager: Option<Box<dyn DeviceManager<'vmm> + 'vmm>>,
@@ -99,6 +111,21 @@ impl<'vmm> VmmBuilder<'vmm> {
     #[cfg_attr(feature = "ffi", ffier(returns_self))]
     pub fn nitro_cpu_overcommit(&mut self, enabled: bool) -> &mut Self {
         self.nitro_cpu_overcommit = enabled;
+        self
+    }
+
+    /// Enable Nitro Sandbox debug mode and take ownership of the serial output.
+    /// Use a writable regular file or a nonblocking descriptor, including for
+    /// terminals and `/dev/null`. Pass `None` (C: `-1`) to disable debug mode.
+    /// Debug mode exposes guest logs and zeros the confidential attestation PCRs.
+    #[cfg(all(
+        feature = "aws-nitro-sandbox",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[cfg_attr(feature = "ffi", ffier(returns_self))]
+    pub fn nitro_debug_console(&mut self, output: Option<OwnedFd>) -> &mut Self {
+        self.nitro_debug_console = output;
         self
     }
 
@@ -717,13 +744,23 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
                     ));
                 }
             }
-            let sandbox = image.build(
+            let mut sandbox = image.build(
                 vcpus_count,
                 ram_mib,
                 devices,
                 builder_cfg.nitro_cpu_overcommit,
             )?;
+            if let Some(output) = builder_cfg.nitro_debug_console {
+                sandbox.set_debug_console(output)?;
+            }
             return Ok(Vmm::nitro(VmmInner::NitroSandbox(sandbox)));
+        }
+        if builder_cfg.nitro_debug_console.is_some() {
+            return Err(ConfigurationError::conflicting(
+                "nitro_debug_console",
+                "payload",
+                "debug console requires a Nitro Sandbox EIF",
+            ));
         }
         if builder_cfg.nitro_cpu_overcommit {
             return Err(ConfigurationError::conflicting(

@@ -849,6 +849,15 @@ typedef KrunResult (*krun_vmm_builder_vcpus_fn)(KrunVmmBuilder handle, uint8_t c
  */
 void krun_vmm_builder_nitro_cpu_overcommit(KrunVmmBuilder handle, bool enabled);
 typedef void (*krun_vmm_builder_nitro_cpu_overcommit_fn)(KrunVmmBuilder handle, bool enabled);
+
+/**
+ * Enable Nitro Sandbox debug mode and take ownership of the serial output.
+ * Use a writable regular file or a nonblocking descriptor, including for
+ * terminals and `/dev/null`. Pass `None` (C: `-1`) to disable debug mode.
+ * Debug mode exposes guest logs and zeros the confidential attestation PCRs.
+ */
+void krun_vmm_builder_nitro_debug_console(KrunVmmBuilder handle, int output /* ownership moves to the callee, also on failure */);
+typedef void (*krun_vmm_builder_nitro_debug_console_fn)(KrunVmmBuilder handle, int output /* ownership moves to the callee, also on failure */);
 #endif
 
 KrunResult krun_vmm_builder_ram_mib(KrunVmmBuilder handle, uint32_t mib, KrunError* err_out);

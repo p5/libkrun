@@ -81,6 +81,8 @@ pub(super) fn run(
         .collect();
     let activation = timeouts.activation.map(|limit| Instant::now() + limit);
     let mut poweroff: Option<Instant> = None;
+    let mut cursor = 0;
+    let mut console = machine.debug_console.as_ref();
     // Machine owns the read-only mapping for the loop. The hypervisor can update it independently.
     let page = unsafe { VolatileSlice::new(machine.info.addr, machine.info.len) };
     loop {
@@ -91,7 +93,7 @@ pub(super) fn run(
             return Err(invalid("Nitro block reset is unsupported"));
         }
         // Retry unpublished records even if the notification preceded the mirror update.
-        let retry = waiting.then(|| now + Duration::from_millis(100));
+        let retry = (waiting || console.is_some()).then(|| now + Duration::from_millis(100));
         let timeout = [retry, activation_deadline, poweroff]
             .into_iter()
             .flatten()
@@ -107,6 +109,12 @@ pub(super) fn run(
                 continue;
             }
             return Err(error);
+        }
+        if let Some(output) = &mut console
+            && let Err(error) = super::transport::write_console(page, &mut cursor, output)
+        {
+            log::warn!("Nitro debug output disabled: {error}");
+            console = None;
         }
         if activation_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(Error::new(

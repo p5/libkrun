@@ -30,8 +30,7 @@ For guest attestation enable the NSM driver (`CONFIG_NSM`) and use
 `/dev/nsm` inside the guest. See the [security model](security-model.md).
 
 Use disposable test images on a sandbox-capable EC2 parent.
-Serial console capture, network devices, snapshots,
-pause/resume, live reset and hotplug are unsupported.
+Snapshots, pause/resume, live reset and hotplug are unsupported.
 
 ## Parent driver
 
@@ -41,6 +40,22 @@ insufficient. The driver must support the PCIe and virtio flags reported
 by `NE_GET_SUPPORTED_FLAGS` and the `NE_CREATE_VM2` launch interface.
 An unsupported capability query or missing flags stop the launch before
 VM creation.
+
+## Debug output
+
+Debug mode exposes guest serial output to the parent and zeros the PCRs in
+confidential attestation documents. Leave it disabled for measured workloads.
+For debugging, build the EIF with a serial console (for example,
+`console=ttyS0`) and call `builder.nitro_debug_console(Some(output))` or
+`krun_vmm_builder_nitro_debug_console(builder, fd)`. The builder takes
+ownership of a writable regular file or a nonblocking descriptor. Open
+terminals and `/dev/null` with `O_NONBLOCK`. Pass `None` or
+`-1` to disable debug mode. The console is output-only. The reader polls
+every 100 ms and may lose output when the ring fills or the guest exits.
+
+To verify output, have the guest print a unique marker on its serial
+console and check the parent file after shutdown. Disable debug mode before
+verifying attestation measurements.
 
 ## Choosing a feature
 
@@ -90,7 +105,7 @@ between low and high RAM for devices. The driver reports the image load
 offset relative to the first RAM region. On Graviton the image and its
 offset must fit in the first 1 GiB even when the sandbox has more RAM.
 With dedicated CPUs the VM creation flags are `0x0242` for direct mode
-and `0x0240` for confidential mode. Debug mode is disabled.
+and `0x0240` for confidential mode. Debug mode is disabled by default.
 
 The payload owns a copy of the EIF. The builder checks RAM fit, device types
 and incompatible options. Omit `.devices(...)` for a diskless boot. Call

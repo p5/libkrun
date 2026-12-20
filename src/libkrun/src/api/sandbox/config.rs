@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::io::Read;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 
 pub(crate) use super::events::Timeouts;
@@ -75,6 +76,7 @@ impl SandboxImage {
             plan: Plan::for_ram(cpus, ram, self.bytes.len(), self.mode)
                 .map_err(|e| ConfigurationError::invalid_arg("ram_mib", e.to_string()))?,
             image: self.bytes,
+            debug_console: None,
             devices,
         })
     }
@@ -84,6 +86,25 @@ pub(crate) struct Sandbox {
     pub(super) plan: Plan,
     pub(super) image: Vec<u8>,
     pub(super) devices: SandboxDevices,
+    pub(super) debug_console: Option<File>,
+}
+
+impl Sandbox {
+    pub(crate) fn set_debug_console(&mut self, output: OwnedFd) -> Result<(), ConfigurationError> {
+        let file = File::from(output);
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0
+            || flags & libc::O_ACCMODE == libc::O_RDONLY
+            || (flags & libc::O_NONBLOCK == 0 && !file.metadata().is_ok_and(|m| m.is_file()))
+        {
+            return Err(ConfigurationError::invalid_arg(
+                "nitro_debug_console",
+                "expected a writable file or nonblocking output",
+            ));
+        }
+        self.debug_console = Some(file);
+        Ok(())
+    }
 }
 
 pub(crate) struct SandboxDevice<T> {
@@ -159,6 +180,27 @@ mod tests {
             let sandbox = image.build(1, 2, SandboxDevices::default(), false).unwrap();
             assert_eq!(sandbox.plan.mode, expected);
         }
+    }
+
+    #[test]
+    fn debug_console_requires_a_writable_sink() {
+        let (mut image, path) = file();
+        image.write_all(&fixture()).unwrap();
+        let build = |output| {
+            let mut builder = VmmBuilder::new();
+            builder
+                .payload(Payload::load_confidential_eif(&path).unwrap())
+                .nitro_debug_console(Some(output))
+                .vcpus(1)
+                .unwrap()
+                .ram_mib(256)
+                .unwrap();
+            builder.build()
+        };
+        assert!(build(File::open(&path).unwrap().into()).is_err());
+        let mut driver = Recorder::new(Mode::Confidential);
+        driver.debug = true;
+        driver.launch(build(file().0.into()).unwrap());
     }
 
     #[test]

@@ -283,6 +283,7 @@ impl<'a> Dma<'a> {
 pub(super) struct Machine {
     pub(super) vm: OwnedFd,
     pub(super) info: Mapping,
+    pub(super) debug_console: Option<File>,
     ram: Vec<Mapping>,
     buffers: Option<Vec<Mapping>>,
 }
@@ -304,6 +305,7 @@ impl Machine {
         let mut machine = Self {
             vm,
             info,
+            debug_console: None,
             ram: Vec::new(),
             buffers: (plan.mode == Mode::Confidential).then(Vec::new),
         };
@@ -374,7 +376,13 @@ impl Machine {
     }
 
     pub(super) fn start(&self, driver: &impl Driver) -> io::Result<()> {
-        driver.configure(&self.vm, Command::Start(&mut Start { flags: 0, cid: 0 }))
+        driver.configure(
+            &self.vm,
+            Command::Start(&mut Start {
+                flags: u64::from(self.debug_console.is_some()),
+                cid: 0,
+            }),
+        )
     }
 }
 
@@ -408,6 +416,7 @@ pub(super) mod tests {
         offset: Option<u64>,
         confidential: bool,
         cpu_overcommit: bool,
+        pub(crate) debug: bool,
     }
     impl Recorder {
         pub(crate) fn new(mode: Mode) -> Self {
@@ -521,7 +530,7 @@ pub(super) mod tests {
                 Command::SetCall(call) => assert_eq!((call.uid, call.vector), (42, 9)),
                 Command::SetInfoEvent(event) => assert_eq!(event.vector, 13),
                 Command::Start(start) => {
-                    assert_eq!((start.flags, start.cid), (0, 0));
+                    assert_eq!((start.flags, start.cid), (u64::from(self.debug), 0));
                     if self.stop_at_start {
                         return Err(Error::from_raw_os_error(libc::ECANCELED));
                     }

@@ -2242,6 +2242,56 @@
           }
         },
         {
+          "name": "nitro_debug_console",
+          "doc": [
+            " Enable Nitro Sandbox debug mode and take ownership of the serial output.",
+            " Use a writable regular file or a nonblocking descriptor, including for",
+            " terminals and `/dev/null`. Pass `None` (C: `-1`) to disable debug mode.",
+            " Debug mode exposes guest logs and zeros the confidential attestation PCRs."
+          ],
+          "receiver": "mut",
+          "params": [
+            {
+              "name": "output",
+              "param_kind": "regular",
+              "type": "OwnedFd",
+              "optional": true
+            }
+          ],
+          "ret": {
+            "return_kind": "value",
+            "type": "Self",
+            "ref_kind": "mut"
+          },
+          "ffi_name": "krun_vmm_builder_nitro_debug_console",
+          "cfg": {
+            "kind": "all",
+            "value": [
+              {
+                "kind": "feature",
+                "value": "aws-nitro-sandbox"
+              },
+              {
+                "kind": "target_os",
+                "value": "linux"
+              },
+              {
+                "kind": "any",
+                "value": [
+                  {
+                    "kind": "target_arch",
+                    "value": "x86_64"
+                  },
+                  {
+                    "kind": "target_arch",
+                    "value": "aarch64"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
           "name": "ram_mib",
           "receiver": "mut",
           "params": [
