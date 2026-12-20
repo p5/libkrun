@@ -351,11 +351,16 @@ mod tests {
         for (field, value) in [(18, 1), (20, 15), (24, 8), (28, 1), (2084, 1)] {
             page[m + field] = value;
         }
-        for (field, addr) in [(32, 4096u64), (40, 8192), (48, 1 << 32)] {
+        let low = plan.regions[0].base as u64;
+        let high = plan.regions[1].base as u64;
+        for (field, addr) in [(32, low + 4096), (40, low + 8192), (48, high)] {
             page[m + field..m + field + 8].copy_from_slice(&addr.to_le_bytes());
         }
         let q = parse(&mut page).unwrap().unwrap();
-        assert_eq!((q.size, q.desc, q.avail, q.used), (8, 4096, 8192, 1 << 32));
+        assert_eq!(
+            (q.size, q.desc, q.avail, q.used),
+            (8, low + 4096, low + 8192, high)
+        );
         let mut extended = page.clone();
         extended[m + 2160] = 1;
         assert!(parse(&mut extended).is_err());
@@ -363,6 +368,11 @@ mod tests {
             let mut bad = page.clone();
             bad[index] = 255;
             assert!(parse(&mut bad).is_err(), "{index}");
+        }
+        #[cfg(target_arch = "aarch64")]
+        for address in [0u64, 0x3fff_fff0, 0x1_0000_0000] {
+            page[m + 32..m + 40].copy_from_slice(&address.to_le_bytes());
+            assert!(parse(&mut page).is_err());
         }
         for address in [0x8000_0000u64, 0x7fff_fff0, u64::MAX - 15] {
             page[m + 32..m + 40].copy_from_slice(&address.to_le_bytes());

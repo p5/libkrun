@@ -273,7 +273,7 @@ enum VmmInner {
     #[cfg(all(
         feature = "aws-nitro-sandbox",
         target_os = "linux",
-        target_arch = "x86_64"
+        any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     NitroSandbox(super::sandbox::config::Sandbox),
     Vmm {
@@ -453,7 +453,7 @@ impl VmmHandle {
     all(
         feature = "aws-nitro-sandbox",
         target_os = "linux",
-        target_arch = "x86_64"
+        any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
 impl<'vmm> Vmm<'vmm> {
@@ -477,7 +477,7 @@ impl<'vmm> Vmm<'vmm> {
             #[cfg(all(
                 feature = "aws-nitro-sandbox",
                 target_os = "linux",
-                target_arch = "x86_64"
+                any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             VmmInner::NitroSandbox(_) => Err(VmControlError::unsupported(
                 "vmm_handle",
@@ -531,7 +531,7 @@ impl<'vmm> Vmm<'vmm> {
             #[cfg(all(
                 feature = "aws-nitro-sandbox",
                 target_os = "linux",
-                target_arch = "x86_64"
+                any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             VmmInner::NitroSandbox(sandbox) => {
                 let exit_code = sandbox
@@ -641,7 +641,7 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
     #[cfg(all(
         feature = "aws-nitro-sandbox",
         target_os = "linux",
-        target_arch = "x86_64"
+        any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     let device_manager = {
         let mut manager = device_manager;
@@ -740,7 +740,7 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
         #[cfg(all(
             feature = "aws-nitro-sandbox",
             target_os = "linux",
-            target_arch = "x86_64"
+            any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         PayloadKind::NitroSandbox(_) => unreachable!("handled above"),
         PayloadKind::Kernel { bundle } => {

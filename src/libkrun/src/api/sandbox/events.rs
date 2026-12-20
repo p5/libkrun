@@ -176,16 +176,13 @@ mod tests {
         page[16] = 2;
         page[21] = 1;
         page[24..32].copy_from_slice(&2344u64.to_le_bytes());
-        for (i, value) in [
-            (18, 1),
-            (20, 15),
-            (24, 8),
-            (28, 1),
-            (41, 1),
-            (49, 2),
-            (2084, 1),
-        ] {
+        for (i, value) in [(18, 1), (20, 15), (24, 8), (28, 1), (2084, 1)] {
             page[384 + i] = value;
+        }
+        let base = plan.regions[0].base as u64;
+        for (field, offset) in [(32, 0), (40, 256), (48, 512)] {
+            let pos = 384 + field;
+            page[pos..pos + 8].copy_from_slice(&(base + offset).to_le_bytes());
         }
         for _ in 0..2 {
             update(&mut disk, &mut active, &plan, page.as_mut_slice().into()).unwrap();

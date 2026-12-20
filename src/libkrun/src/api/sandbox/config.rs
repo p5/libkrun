@@ -5,7 +5,7 @@ use std::io::{self, Read};
 use std::path::Path;
 
 pub(crate) use super::events::Timeouts;
-use super::{LOW_LIMIT, Plan, validate_image};
+use super::{LOW_RAM_MAX_SIZE, Plan, validate_image};
 use crate::api::{BlockDevice, error::PayloadError};
 
 pub(crate) struct SandboxImage {
@@ -17,17 +17,17 @@ impl SandboxImage {
         let file_error = |error| PayloadError::file_io(path, error);
         let file = File::open(path).map_err(file_error)?;
         let metadata = file.metadata().map_err(file_error)?;
-        if !metadata.is_file() || metadata.len() > LOW_LIMIT as u64 {
+        if !metadata.is_file() || metadata.len() > LOW_RAM_MAX_SIZE as u64 {
             return Err(PayloadError::unsupported(
                 "Nitro Sandbox",
                 "expected a regular EIF fitting in low memory",
             ));
         }
         let mut bytes = Vec::new();
-        file.take(LOW_LIMIT as u64 + 1)
+        file.take(LOW_RAM_MAX_SIZE as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(file_error)?;
-        if bytes.len() > LOW_LIMIT {
+        if bytes.len() > LOW_RAM_MAX_SIZE {
             return Err(PayloadError::unsupported(
                 "Nitro Sandbox",
                 "EIF exceeds low memory",

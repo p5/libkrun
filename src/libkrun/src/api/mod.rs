@@ -221,12 +221,12 @@ ffier::library_definition!("krun", library_tag = 1,
 #[cfg(all(
     feature = "aws-nitro-sandbox",
     target_os = "linux",
-    target_arch = "x86_64"
+    any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod sandbox;
 #[cfg(all(
     feature = "aws-nitro-sandbox",
     target_os = "linux",
-    target_arch = "x86_64"
+    any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub use device_builders::NitroSandboxDeviceManager;

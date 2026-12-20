@@ -1,22 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Direct-mode Nitro Sandboxes on Linux x86_64.
+//! Direct-mode Nitro Sandboxes on Linux x86_64 and aarch64.
 
 #[cfg(feature = "aws-nitro-sandbox")]
 pub(crate) mod config;
 mod driver;
 mod events;
-#[cfg(all(
-    feature = "aws-nitro-sandbox",
-    target_os = "linux",
-    target_arch = "x86_64"
-))]
+#[cfg(feature = "aws-nitro-sandbox")]
 pub(crate) mod runtime;
 mod transport;
 use std::io::{self, Error, ErrorKind};
 
 const MIB: usize = 1 << 20;
-const LOW_LIMIT: usize = 2048 * MIB;
-const HIGH_BASE: usize = 4096 * MIB;
+
+#[cfg(target_arch = "x86_64")]
+const ENCLAVE_RAM_BASE: usize = 0;
+#[cfg(target_arch = "aarch64")]
+const ENCLAVE_RAM_BASE: usize = 0x4000_0000;
+const PCIE_MMIO_BASE: usize = 0x8000_0000;
+const LOW_RAM_MAX_SIZE: usize = PCIE_MMIO_BASE - ENCLAVE_RAM_BASE;
+#[cfg(target_arch = "x86_64")]
+const HIGH_RAM_BASE: usize = 0x1_0000_0000;
+#[cfg(target_arch = "aarch64")]
+const HIGH_RAM_BASE: usize = 0x4_0000_0000;
+
+// Bit zero selects aarch64 in the EIF, but means debug mode in the driver.
+const EIF_ARCH_FLAG: u16 = cfg!(target_arch = "aarch64") as u16;
 const PCIE_VIRTIO: u16 = (1 << 6) | (1 << 9);
 const HEADER: usize = 548;
 
@@ -38,9 +46,11 @@ struct Plan {
 fn validate_image(image: &[u8]) -> io::Result<()> {
     if image.len() < HEADER
         || &image[..6] != b".eif\0\x04"
-        || image[6..8] != PCIE_VIRTIO.to_be_bytes()
+        || image[6..8] != (EIF_ARCH_FLAG | PCIE_VIRTIO).to_be_bytes()
     {
-        return Err(invalid("expected a x86_64 v4 PCIe virtio EIF"));
+        return Err(invalid(
+            "expected a v4 PCIe virtio EIF for the host architecture",
+        ));
     }
     let count = u16::from_be_bytes([image[26], image[27]]) as usize;
     if !(1..=32).contains(&count) {
@@ -78,14 +88,17 @@ impl Plan {
             return Err(invalid("expected vCPUs and a positive multiple of 2 MiB"));
         }
         let bytes = ram_mib as usize * MIB;
-        let low = bytes.min(LOW_LIMIT);
+        let low = bytes.min(LOW_RAM_MAX_SIZE);
         if image_len > low {
             return Err(invalid("EIF exceeds low RAM"));
         }
-        let mut regions = vec![Region { base: 0, len: low }];
+        let mut regions = vec![Region {
+            base: ENCLAVE_RAM_BASE,
+            len: low,
+        }];
         if bytes > low {
             regions.push(Region {
-                base: HIGH_BASE,
+                base: HIGH_RAM_BASE,
                 len: bytes - low,
             });
         }
@@ -96,7 +109,11 @@ impl Plan {
 #[cfg(test)]
 fn fixture() -> Vec<u8> {
     let mut image = vec![0; HEADER + 13];
-    image[..8].copy_from_slice(b".eif\0\x04\x02\x40");
+    image[..6].copy_from_slice(b".eif\0\x04");
+    #[cfg(target_arch = "x86_64")]
+    image[6..8].copy_from_slice(&0x0240u16.to_be_bytes());
+    #[cfg(target_arch = "aarch64")]
+    image[6..8].copy_from_slice(&0x0241u16.to_be_bytes());
     image[27] = 1;
     image[28..36].copy_from_slice(&HEADER.to_be_bytes());
     image[291] = 1;
@@ -110,21 +127,32 @@ mod tests {
 
     #[test]
     fn splits_only_above_pci_gap() {
-        for size in [2, 1024, 2048, 2050, 4096] {
-            let plan = Plan::new(2, size, &fixture()).unwrap();
-            assert_eq!(plan.cpus, 2);
-            assert_eq!(plan.regions[0].len, (size as usize * MIB).min(LOW_LIMIT));
-            assert_eq!(plan.regions.len(), if size > 2048 { 2 } else { 1 });
-            if size > 2048 {
-                assert_eq!(
-                    plan.regions[1],
-                    Region {
-                        base: HIGH_BASE,
-                        len: (size as usize - 2048) * MIB
-                    }
-                );
+        #[cfg(target_arch = "x86_64")]
+        let (base, low_mib, high) = (0, 2048, 0x1_0000_0000);
+        #[cfg(target_arch = "aarch64")]
+        let (base, low_mib, high) = (0x4000_0000, 1024, 0x4_0000_0000);
+        for size in [2, low_mib - 2, low_mib, low_mib + 2, 4096] {
+            let plan = Plan::new(1, size, &fixture()).unwrap();
+            assert_eq!(plan.cpus, 1);
+            let mut expected = vec![Region {
+                base,
+                len: size.min(low_mib) as usize * MIB,
+            }];
+            if size > low_mib {
+                expected.push(Region {
+                    base: high,
+                    len: (size - low_mib) as usize * MIB,
+                });
             }
+            assert_eq!(plan.regions, expected);
         }
+    }
+
+    #[test]
+    fn rejects_eif_for_other_architecture() {
+        let mut image = fixture();
+        image[7] ^= 1;
+        assert!(Plan::new(2, 2, &image).is_err());
     }
 
     #[test]

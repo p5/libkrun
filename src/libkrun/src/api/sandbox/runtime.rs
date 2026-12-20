@@ -183,13 +183,14 @@ mod tests {
         device.set_read_pool_size(2);
         let mut disk = Disk::attach(device, &machine, &plan, &driver).unwrap();
         assert_eq!(disk.block.is_read_only(), read_only);
+        let base = plan.regions[0].base as u64;
         let queue = Ready {
             reset: 0,
             features: (1 << 32) | (1 << 9) | (u64::from(read_only) << 5),
             size: 8,
-            desc: 4096,
-            avail: 8192,
-            used: 12288,
+            desc: base + 4096,
+            avail: base + 8192,
+            used: base + 12288,
         };
         let ram = &machine.ram[0];
         {
@@ -197,7 +198,7 @@ mod tests {
             let mem = unsafe { slice::from_raw_parts_mut(ram.addr, ram.len) };
             let mut descriptor = |index: usize, addr: u64, len: u32, flags: u16, next: u16| {
                 let pos = 4096 + 16 * index;
-                mem[pos..pos + 8].copy_from_slice(&addr.to_le_bytes());
+                mem[pos..pos + 8].copy_from_slice(&(base + addr).to_le_bytes());
                 mem[pos + 8..pos + 12].copy_from_slice(&len.to_le_bytes());
                 mem[pos + 12..pos + 14].copy_from_slice(&flags.to_le_bytes());
                 mem[pos + 14..pos + 16].copy_from_slice(&next.to_le_bytes());

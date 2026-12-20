@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Linux x86_64 Nitro Sandbox driver interface.
+//! Linux Nitro Sandbox driver interface.
 
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
@@ -307,9 +307,9 @@ impl Machine {
         {
             return Err(invalid("EIF exceeds low RAM at driver load offset"));
         }
-        for region in &plan.regions {
+        for (index, region) in plan.regions.iter().enumerate() {
             let mapping = driver.allocate(region.len, true)?;
-            if region.base == 0 {
+            if index == 0 {
                 // The checked range lies in this writable mapping, before donation.
                 unsafe {
                     ptr::copy_nonoverlapping(image.as_ptr(), mapping.addr.add(offset), image.len());

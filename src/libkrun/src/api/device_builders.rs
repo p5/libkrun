@@ -1,7 +1,7 @@
 #[cfg(all(
     feature = "aws-nitro-sandbox",
     target_os = "linux",
-    target_arch = "x86_64"
+    any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 use super::sandbox::config::{SandboxDevices, Timeouts};
 use std::collections::HashMap;
@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(all(
     feature = "aws-nitro-sandbox",
     target_os = "linux",
-    target_arch = "x86_64"
+    any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 use std::time::Duration;
 
@@ -380,7 +380,7 @@ mod sealed {
         #[cfg(all(
             feature = "aws-nitro-sandbox",
             target_os = "linux",
-            target_arch = "x86_64"
+            any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         fn into_sandbox_block(self: Box<Self>) -> Result<super::BlockDevice, ConfigurationError> {
             Err(ConfigurationError::invalid_arg(
@@ -394,7 +394,7 @@ mod sealed {
         #[cfg(all(
             feature = "aws-nitro-sandbox",
             target_os = "linux",
-            target_arch = "x86_64"
+            any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         fn take_sandbox_devices(
             &mut self,
@@ -444,7 +444,7 @@ pub trait DeviceManager<'vmm>: sealed::Sealed + Send + 'vmm {
 #[cfg(all(
     feature = "aws-nitro-sandbox",
     target_os = "linux",
-    target_arch = "x86_64"
+    any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[derive(Default)]
 pub struct NitroSandboxDeviceManager<'vmm> {
@@ -455,7 +455,7 @@ pub struct NitroSandboxDeviceManager<'vmm> {
 #[cfg(all(
     feature = "aws-nitro-sandbox",
     target_os = "linux",
-    target_arch = "x86_64"
+    any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 impl<'vmm> NitroSandboxDeviceManager<'vmm> {
     pub fn new() -> Self {
@@ -478,7 +478,7 @@ impl<'vmm> NitroSandboxDeviceManager<'vmm> {
 #[cfg(all(
     feature = "aws-nitro-sandbox",
     target_os = "linux",
-    target_arch = "x86_64"
+    any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 impl<'vmm> DeviceManager<'vmm> for NitroSandboxDeviceManager<'vmm> {
     fn add(&mut self, device: impl AttachDevice<'vmm>) {
@@ -489,7 +489,7 @@ impl<'vmm> DeviceManager<'vmm> for NitroSandboxDeviceManager<'vmm> {
 #[cfg(all(
     feature = "aws-nitro-sandbox",
     target_os = "linux",
-    target_arch = "x86_64"
+    any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 impl sealed::Sealed for NitroSandboxDeviceManager<'_> {
     fn take_sandbox_devices(&mut self) -> Result<Option<SandboxDevices>, ConfigurationError> {
@@ -1970,7 +1970,7 @@ impl sealed::Device for BlockDevice {
     #[cfg(all(
         feature = "aws-nitro-sandbox",
         target_os = "linux",
-        target_arch = "x86_64"
+        any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     fn into_sandbox_block(self: Box<Self>) -> Result<BlockDevice, ConfigurationError> {
         Ok(*self)

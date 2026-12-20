@@ -9,7 +9,7 @@ use crate::NitroConfig;
 #[cfg(all(
     feature = "aws-nitro-sandbox",
     target_os = "linux",
-    target_arch = "x86_64"
+    any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 use super::sandbox::config::SandboxImage;
 
@@ -37,7 +37,7 @@ pub(crate) enum PayloadKind {
     #[cfg(all(
         feature = "aws-nitro-sandbox",
         target_os = "linux",
-        target_arch = "x86_64"
+        any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     NitroSandbox(SandboxImage),
 }
@@ -172,7 +172,7 @@ impl Payload {
     #[cfg(all(
         feature = "aws-nitro-sandbox",
         target_os = "linux",
-        target_arch = "x86_64"
+        any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     #[cfg_attr(feature = "ffi", ffier(skip))]
     pub fn load_eif(path: &Path) -> Result<Self, PayloadError> {
