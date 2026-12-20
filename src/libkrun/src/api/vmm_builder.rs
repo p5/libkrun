@@ -270,6 +270,12 @@ impl<'vmm> VmmBuilder<'vmm> {
 }
 
 enum VmmInner {
+    #[cfg(all(
+        feature = "aws-nitro-sandbox",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    NitroSandbox(super::sandbox::config::Sandbox),
     Vmm {
         vmm: Arc<Mutex<InnerVmm>>,
         event_manager: EventManager,
@@ -442,6 +448,24 @@ impl VmmHandle {
     }
 }
 
+#[cfg(any(
+    feature = "aws-nitro",
+    all(
+        feature = "aws-nitro-sandbox",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )
+))]
+impl<'vmm> Vmm<'vmm> {
+    fn nitro(inner: VmmInner) -> Self {
+        Self {
+            connection: ControlConnection::new(),
+            inner,
+            _lifetime: PhantomData,
+        }
+    }
+}
+
 #[cfg_attr(feature = "ffi", ffier::export(covariant('vmm)))]
 impl<'vmm> Vmm<'vmm> {
     /// Obtain a thread-safe handle to the inner VMM.
@@ -450,6 +474,15 @@ impl<'vmm> Vmm<'vmm> {
     /// The handle can be moved to another thread for pause/resume.
     pub fn handle(&self) -> Result<VmmHandle, VmControlError> {
         match &self.inner {
+            #[cfg(all(
+                feature = "aws-nitro-sandbox",
+                target_os = "linux",
+                target_arch = "x86_64"
+            ))]
+            VmmInner::NitroSandbox(_) => Err(VmControlError::unsupported(
+                "vmm_handle",
+                "Nitro Sandboxes have no pause or resume support",
+            )),
             VmmInner::Vmm {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 vmm,
@@ -481,7 +514,11 @@ impl<'vmm> Vmm<'vmm> {
     /// to start. A fatal event loop error runs the VM's exit observers and
     /// exits the host process with status 1.
     ///
-    /// Guest termination exits the host process with the guest's exit status.
+    /// Nitro Sandbox termination exits with status 0. The driver cannot report
+    /// the guest application's status. The classic Nitro launcher obtains it
+    /// from its guest agent.
+    ///
+    /// For a conventional VM, guest termination exits with the guest's status.
     /// The first applicable source determines that status.
     /// - The virtiofs exit-code ioctl (`0x7602` on `/`), when enabled on an
     ///   overlay via `FsOverlay::set_exit_code_ioctl(true)`
@@ -491,6 +528,17 @@ impl<'vmm> Vmm<'vmm> {
     /// - The vCPU exit code (`0` for a normal shutdown, non-zero on error).
     pub fn run_and_exit(self) -> Result<Never, StartError> {
         match self.inner {
+            #[cfg(all(
+                feature = "aws-nitro-sandbox",
+                target_os = "linux",
+                target_arch = "x86_64"
+            ))]
+            VmmInner::NitroSandbox(sandbox) => {
+                let exit_code = sandbox
+                    .run()
+                    .map_err(|e| StartError::Internal(format!("Nitro Sandbox: {e}").into()))?;
+                unsafe { libc::_exit(exit_code) }
+            }
             VmmInner::Vmm {
                 vmm,
                 mut event_manager,
@@ -580,6 +628,7 @@ fn configuration_error(e: crate::vmm::builder::StartMicrovmError) -> Configurati
 fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> {
     use super::payload::PayloadKind;
 
+    let device_manager = builder_cfg.device_manager;
     let vcpus_count = builder_cfg
         .vcpus
         .ok_or_else(|| ConfigurationError::invalid_arg("vcpus", "the vCPU count is not set"))?;
@@ -589,19 +638,75 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
     let payload = builder_cfg
         .payload
         .ok_or_else(|| ConfigurationError::invalid_arg("payload", "no payload is set"))?;
+    #[cfg(all(
+        feature = "aws-nitro-sandbox",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    let device_manager = {
+        let mut manager = device_manager;
+        let devices = match manager.as_mut() {
+            Some(manager) => manager.take_sandbox_devices()?,
+            None => None,
+        };
+        if let PayloadKind::NitroSandbox(image) = payload.kind {
+            let devices = match (devices, manager) {
+                (Some(devices), _) => devices,
+                (None, None) => Default::default(),
+                (None, Some(_)) => {
+                    return Err(ConfigurationError::conflicting(
+                        "devices",
+                        "payload",
+                        "an EIF requires NitroSandboxDeviceManager",
+                    ));
+                }
+            };
+            for (enabled, option) in [
+                (!builder_cfg.serial_consoles.is_empty(), "serial_consoles"),
+                (builder_cfg.kernel_console.is_some(), "kernel_console"),
+                (builder_cfg.nested_virt, "nested_virt"),
+                (builder_cfg.reset_exit_code.is_some(), "reset_exit_code"),
+                (builder_cfg.invariant_tsc, "invariant_tsc"),
+                (builder_cfg.split_irqchip, "split_irqchip"),
+                (builder_cfg.transparent_huge_pages, "transparent_huge_pages"),
+                (builder_cfg.acpi, "acpi"),
+                (
+                    !builder_cfg.smbios_oem_strings.is_empty(),
+                    "smbios_oem_strings",
+                ),
+                (builder_cfg.shutdown_support, "shutdown_support"),
+                (!payload.cmdline.is_empty(), "cmdline"),
+            ] {
+                if enabled {
+                    return Err(ConfigurationError::conflicting(
+                        option,
+                        "payload",
+                        "unsupported for a Nitro Sandbox",
+                    ));
+                }
+            }
+            let sandbox = image
+                .build(vcpus_count, ram_mib, devices)
+                .map_err(|e| ConfigurationError::invalid_arg("ram_mib", e.to_string()))?;
+            return Ok(Vmm::nitro(VmmInner::NitroSandbox(sandbox)));
+        }
+        if devices.is_some() {
+            return Err(ConfigurationError::conflicting(
+                "devices",
+                "payload",
+                "NitroSandboxDeviceManager requires an EIF",
+            ));
+        }
+        manager
+    };
 
     #[cfg(feature = "aws-nitro")]
     if let PayloadKind::Nitro(nitro_config) = payload.kind {
         let enclave = nitro_config.into_enclave(vcpus_count, ram_mib as usize)?;
-        return Ok(Vmm {
-            connection: ControlConnection::new(),
-            inner: VmmInner::Nitro(enclave),
-            _lifetime: PhantomData,
-        });
+        return Ok(Vmm::nitro(VmmInner::Nitro(enclave)));
     }
 
-    let pci_enabled = builder_cfg
-        .device_manager
+    let pci_enabled = device_manager
         .as_ref()
         .is_some_and(|manager| manager.uses_pci());
     if pci_enabled && !builder_cfg.acpi {
@@ -612,8 +717,7 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
         ));
     }
 
-    let device_manager = builder_cfg
-        .device_manager
+    let device_manager = device_manager
         .ok_or_else(|| ConfigurationError::invalid_arg("devices", "no devices are set"))?;
 
     let mut vm_resources = VmResources::default();
@@ -633,6 +737,12 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
         })?;
 
     match payload.kind {
+        #[cfg(all(
+            feature = "aws-nitro-sandbox",
+            target_os = "linux",
+            target_arch = "x86_64"
+        ))]
+        PayloadKind::NitroSandbox(_) => unreachable!("handled above"),
         PayloadKind::Kernel { bundle } => {
             vm_resources.kernel_bundle = Some(bundle);
         }

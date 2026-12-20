@@ -218,5 +218,15 @@ ffier::library_definition!("krun", library_tag = 1,
     bitflags crate::api::device_builders::GpuCapset,
 );
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "aws-nitro-sandbox",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
 mod sandbox;
+#[cfg(all(
+    feature = "aws-nitro-sandbox",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+pub use device_builders::NitroSandboxDeviceManager;

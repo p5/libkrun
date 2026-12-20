@@ -15,6 +15,7 @@ amd-sev = ["blk", "bitfield", "iocuddle", "tee", "kbs-types", "serde", "serde_js
 tdx = ["blk", "tee", "kbs-types", "serde", "serde_json", "dep:tdx", "devices/tdx", "arch/tdx", "cpuid/tdx"]
 net = ["devices/net"]
 blk = ["devices/blk"]
+aws-nitro-sandbox = ["blk"]
 gpu = ["devices/gpu", "dep:krun_display"]
 gpu-virglrenderer = ["gpu", "devices/gpu-virglrenderer"]
 gpu-gfxstream = ["gpu", "devices/gpu-gfxstream"]

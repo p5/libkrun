@@ -332,7 +332,7 @@ impl Machine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::fixture;
     use super::*;
     use std::cell::RefCell;
@@ -350,7 +350,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Recorder {
+    pub(crate) struct Recorder {
         calls: RefCell<Vec<u32>>,
         fail: Option<usize>,
         peer: RefCell<Option<UnixStream>>,

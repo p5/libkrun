@@ -6,6 +6,13 @@ pub use crate::vmm::vmm_config::external_kernel::KernelFormat;
 #[cfg(feature = "aws-nitro")]
 use crate::NitroConfig;
 
+#[cfg(all(
+    feature = "aws-nitro-sandbox",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+use super::sandbox::config::SandboxImage;
+
 pub(crate) enum PayloadKind {
     Kernel {
         bundle: crate::vmm::vmm_config::kernel_bundle::KernelBundle,
@@ -27,6 +34,12 @@ pub(crate) enum PayloadKind {
     },
     #[cfg(feature = "aws-nitro")]
     Nitro(NitroConfig),
+    #[cfg(all(
+        feature = "aws-nitro-sandbox",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    NitroSandbox(SandboxImage),
 }
 
 pub struct Payload {
@@ -151,6 +164,22 @@ impl Payload {
                 kernel.cmdline = Some(self.cmdline.clone());
             }
         }
+    }
+
+    /// Load a v4 PCIe virtio EIF for a direct-mode Nitro Sandbox.
+    /// The parent can read and modify guest memory. The caller must authenticate
+    /// the image. The command line is embedded in the EIF.
+    #[cfg(all(
+        feature = "aws-nitro-sandbox",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    #[cfg_attr(feature = "ffi", ffier(skip))]
+    pub fn load_eif(path: &Path) -> Result<Self, PayloadError> {
+        Ok(Self {
+            kind: PayloadKind::NitroSandbox(SandboxImage::load(path)?),
+            cmdline: String::new(),
+        })
     }
 
     #[cfg(feature = "aws-nitro")]

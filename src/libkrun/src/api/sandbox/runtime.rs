@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::io::{self, Error};
+use std::os::fd::{AsRawFd, RawFd};
+use std::sync::Arc;
+
+use devices::virtio::{Block, DeviceQueue, InterruptTransport, Queue, VirtioDevice};
+use utils::eventfd::{EFD_NONBLOCK, EventFd};
+use vm_memory::{GuestAddress, GuestMemoryMmap, GuestRegionMmap, mmap::MmapRegion};
+
+use super::{
+    Plan,
+    config::Sandbox,
+    driver::{Driver, Linux, Machine},
+    events::{self, Workspace},
+    invalid,
+    transport::{self, Events, Ready},
+};
+use crate::api::BlockDevice;
+
+impl Sandbox {
+    pub(crate) fn run(self) -> io::Result<i32> {
+        let driver = Linux::open("/dev/nitro_enclaves")?;
+        let machine = Machine::prepare(&driver, &self.plan, &self.image)?;
+        drop(self.image);
+        let disks = self
+            .devices
+            .blocks
+            .into_iter()
+            .map(|device| Disk::attach(device, &machine, &self.plan, &driver))
+            .collect::<io::Result<Vec<_>>>()?;
+        machine.start(&driver)?;
+        if let Err(error) = events::run(&machine, &self.plan, disks, self.devices.timeouts) {
+            log::error!("Nitro Sandbox event loop failed: {error}");
+            return Ok(1);
+        }
+        Ok(0)
+    }
+}
+
+struct Disk<'a> {
+    block: Block,
+    machine: &'a Machine,
+    plan: &'a Plan,
+    kick: Arc<EventFd>,
+    call: Arc<EventFd>,
+    info: EventFd,
+    uid: u64,
+}
+
+impl<'a> Disk<'a> {
+    fn attach(
+        config: BlockDevice,
+        machine: &'a Machine,
+        plan: &'a Plan,
+        driver: &impl Driver,
+    ) -> io::Result<Self> {
+        let block = config.into_block()?;
+        if block.queue_config().len() != 1 {
+            return Err(invalid("expected one block queue"));
+        }
+        let kick = Arc::new(EventFd::new(EFD_NONBLOCK)?);
+        let call = Arc::new(EventFd::new(EFD_NONBLOCK)?);
+        let info = EventFd::new(EFD_NONBLOCK)?;
+        let mut bytes = vec![
+            0;
+            block
+                .config_len()
+                .ok_or_else(|| invalid("missing block configuration"))?
+                as usize
+        ];
+        block.read_config(0, &mut bytes);
+        let events = Events {
+            kick: kick.as_raw_fd(),
+            call: call.as_raw_fd(),
+            info: info.as_raw_fd(),
+        };
+        let uid = transport::register(driver, &machine.vm, block.avail_features(), &bytes, events)?;
+        Ok(Self {
+            block,
+            machine,
+            plan,
+            kick,
+            call,
+            info,
+            uid,
+        })
+    }
+}
+
+impl Workspace for Disk<'_> {
+    fn event(&self) -> RawFd {
+        self.info.as_raw_fd()
+    }
+    fn drain(&self) -> io::Result<()> {
+        self.info.read().map(|_| ())
+    }
+    fn negotiation(&self) -> (u64, u64, u16) {
+        (
+            self.uid,
+            self.block.avail_features(),
+            self.block.queue_config()[0].size,
+        )
+    }
+    fn activate(&mut self, ready: &Ready) -> io::Result<()> {
+        let mut regions = Vec::new();
+        for (ram, layout) in self.machine.ram.iter().zip(&self.plan.regions) {
+            // build_raw borrows the driver's mapping. Disk::drop joins the only
+            // consumer before Machine can unmap it. Never expose this memory.
+            let mapping = unsafe {
+                MmapRegion::build_raw(
+                    ram.addr,
+                    ram.len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                )
+            }
+            .map_err(|e| Error::other(format!("guest mapping: {e:?}")))?;
+            regions.push(
+                GuestRegionMmap::new(mapping, GuestAddress(layout.base as u64))
+                    .ok_or_else(|| invalid("invalid RAM region"))?,
+            );
+        }
+        let memory = GuestMemoryMmap::from_regions(regions)
+            .map_err(|e| Error::other(format!("guest memory: {e:?}")))?;
+        let mut q = Queue::new(self.negotiation().2);
+        q.size = ready.size;
+        q.ready = true;
+        q.desc_table = GuestAddress(ready.desc);
+        q.avail_ring = GuestAddress(ready.avail);
+        q.used_ring = GuestAddress(ready.used);
+        if !q.is_valid(&memory) {
+            return Err(invalid("invalid block queue"));
+        }
+        const EVENT_IDX: u64 = 1 << 29;
+        q.set_event_idx(ready.features & EVENT_IDX != 0);
+        self.block.set_acked_features(ready.features);
+        let interrupt = InterruptTransport::single_queue(self.call.clone());
+        self.block
+            .activate(
+                memory,
+                interrupt,
+                vec![DeviceQueue::new(q, self.kick.clone())],
+            )
+            .map_err(|e| Error::other(format!("block activation: {e:?}")))?;
+        self.kick.write(1)
+    }
+}
+
+impl Drop for Disk<'_> {
+    fn drop(&mut self) {
+        self.block.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{driver::tests::Recorder, fixture};
+    use super::*;
+    use crate::api::{DiskFormat, SyncMode};
+    use std::fs::File;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::FileExt;
+    use std::path::PathBuf;
+
+    use std::slice;
+
+    const READ: u32 = 0;
+    const WRITE: u32 = 1;
+    const FLUSH: u32 = 4;
+
+    // Publish the entire batch before activation so the test can inspect RAM after the worker joins.
+    fn request(file: &File, op: u32, read_only: bool) {
+        let driver = Recorder::default();
+        let image = fixture();
+        let plan = Plan::new(2, 2, &image).unwrap();
+        let machine = Machine::prepare(&driver, &plan, &image).unwrap();
+        let path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        let mut device = BlockDevice::new("data", &path, DiskFormat::Raw).unwrap();
+        device.set_sync_mode(SyncMode::Full);
+        device.set_read_only(read_only);
+        device.set_parallel_reads(op == READ);
+        device.set_read_pool_size(2);
+        let mut disk = Disk::attach(device, &machine, &plan, &driver).unwrap();
+        assert_eq!(disk.block.is_read_only(), read_only);
+        let queue = Ready {
+            reset: 0,
+            features: (1 << 32) | (1 << 9) | (u64::from(read_only) << 5),
+            size: 8,
+            desc: 4096,
+            avail: 8192,
+            used: 12288,
+        };
+        let ram = &machine.ram[0];
+        {
+            // The worker has no access to this writable mapping until activation.
+            let mem = unsafe { slice::from_raw_parts_mut(ram.addr, ram.len) };
+            let mut descriptor = |index: usize, addr: u64, len: u32, flags: u16, next: u16| {
+                let pos = 4096 + 16 * index;
+                mem[pos..pos + 8].copy_from_slice(&addr.to_le_bytes());
+                mem[pos + 8..pos + 12].copy_from_slice(&len.to_le_bytes());
+                mem[pos + 12..pos + 14].copy_from_slice(&flags.to_le_bytes());
+                mem[pos + 14..pos + 16].copy_from_slice(&next.to_le_bytes());
+            };
+            descriptor(0, 16384, 16, 1, 1);
+            descriptor(1, 20480, 512, if op == READ { 3 } else { 1 }, 2);
+            descriptor(2, 24576, 1, 2, 0);
+            if op == WRITE {
+                descriptor(3, 28672, 16, 1, 4);
+                descriptor(4, 32768, 1, 2, 0);
+            }
+            mem[16384..16388].copy_from_slice(&op.to_le_bytes());
+            mem[24576] = 255;
+            mem[8194] = 1;
+            if op == WRITE {
+                mem[20480..20992].fill(if read_only { 0xff } else { 0x5a });
+                mem[28672..28676].copy_from_slice(&FLUSH.to_le_bytes());
+                mem[32768] = 255;
+                mem[8198] = 3;
+                mem[8194] = 2;
+            }
+        }
+        disk.activate(&queue).unwrap();
+        let mut fd = libc::pollfd {
+            fd: disk.call.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let expected = if op == WRITE { 2 } else { 1 };
+        let mut completed = 0;
+        while completed < expected {
+            assert_eq!(unsafe { libc::poll(&mut fd, 1, 5000) }, 1);
+            completed += disk.call.read().unwrap();
+        }
+        assert_eq!(completed, expected);
+        drop(disk);
+        let mem = unsafe { slice::from_raw_parts(ram.addr, ram.len) };
+        assert_eq!(mem[24576], u8::from(op == WRITE && read_only));
+        if op == WRITE {
+            assert_eq!(mem[32768], 0);
+        } else {
+            assert_eq!(&mem[20480..20992], &[0x5a; 512]);
+        }
+    }
+
+    #[test]
+    fn routes_independent_disks_by_uid_and_waits_for_both() {
+        use std::cell::RefCell;
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        struct Probe<'a> {
+            uid: u64,
+            seen: &'a RefCell<Vec<(u64, u64)>>,
+            exit: &'a UnixStream,
+        }
+
+        impl Workspace for Probe<'_> {
+            fn event(&self) -> RawFd {
+                -1
+            }
+            fn negotiation(&self) -> (u64, u64, u16) {
+                (self.uid, 1 << 32, 8)
+            }
+            fn activate(&mut self, queue: &Ready) -> io::Result<()> {
+                let mut seen = self.seen.borrow_mut();
+                seen.push((self.uid, queue.desc));
+                if seen.len() == 2 {
+                    self.exit.shutdown(Shutdown::Both)?;
+                }
+                Ok(())
+            }
+            fn drain(&self) -> io::Result<()> {
+                unreachable!()
+            }
+        }
+
+        let driver = Recorder::default();
+        let image = fixture();
+        let plan = Plan::new(1, 2, &image).unwrap();
+        let mut machine = Machine::prepare(&driver, &plan, &image).unwrap();
+        let (vm, exit) = UnixStream::pair().unwrap();
+        machine.vm = vm.into();
+        // Only the fake driver provides a writable mirror, before event processing begins.
+        let page = unsafe { slice::from_raw_parts_mut(machine.info.addr, machine.info.len) };
+        page[..4].copy_from_slice(b"NICS");
+        page[8] = 2;
+        let base = plan.regions[0].base as u64;
+        for (index, uid) in [41, 42].into_iter().enumerate() {
+            let entry = 16 + 48 * index;
+            let offset = 4096 * (index + 1);
+            page[entry] = 2;
+            page[entry + 4..entry + 8].copy_from_slice(&(offset as u32).to_le_bytes());
+            page[entry + 8..entry + 16].copy_from_slice(&2344u64.to_le_bytes());
+            page[entry + 16] = uid;
+            let mirror = &mut page[offset + 128..];
+            for (i, value) in [(18, 1), (20, 15), (24, 8), (28, 1), (2084, 1)] {
+                mirror[i] = value;
+            }
+            for (i, addr) in [(32, 0), (40, 256), (48, 512)] {
+                mirror[i..i + 8].copy_from_slice(&(base + offset as u64 + addr).to_le_bytes());
+            }
+        }
+        let seen = RefCell::new(Vec::new());
+        let disks = [42, 41]
+            .into_iter()
+            .map(|uid| Probe {
+                uid,
+                seen: &seen,
+                exit: &exit,
+            })
+            .collect();
+        events::run(
+            &machine,
+            &plan,
+            disks,
+            events::Timeouts {
+                activation: Some(Duration::from_secs(2)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut seen = seen.into_inner();
+        seen.sort_unstable();
+        assert_eq!(seen, [(41, base + 4096), (42, base + 8192)]);
+    }
+
+    #[test]
+    fn block_worker_write_flush_and_read_across_attachments() {
+        let fd = unsafe { libc::memfd_create(c"nitro-disk".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        let file = unsafe { File::from_raw_fd(fd) };
+        file.set_len(4096).unwrap();
+        request(&file, WRITE, false);
+        request(&file, WRITE, true);
+        let mut bytes = [0; 512];
+        file.read_exact_at(&mut bytes, 0).unwrap();
+        assert_eq!(bytes, [0x5a; 512]);
+        request(&file, READ, true);
+    }
+}

@@ -228,7 +228,7 @@ impl PayloadError {
         Self::LibkrunfwAbiMismatch(LibkrunfwAbiMismatchDetails { expected, found })
     }
 
-    #[cfg(not(feature = "tee"))]
+    #[cfg(any(not(feature = "tee"), feature = "aws-nitro-sandbox"))]
     pub(crate) fn unsupported(feature: &'static str, reason: impl Into<Box<str>>) -> Self {
         Self::Unsupported(UnsupportedDetails {
             feature,

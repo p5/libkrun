@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Direct-mode Nitro Sandboxes on Linux x86_64.
 
+#[cfg(feature = "aws-nitro-sandbox")]
+pub(crate) mod config;
 mod driver;
 mod events;
+#[cfg(all(
+    feature = "aws-nitro-sandbox",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+pub(crate) mod runtime;
 mod transport;
 use std::io::{self, Error, ErrorKind};
 
@@ -27,40 +35,52 @@ struct Plan {
     regions: Vec<Region>,
 }
 
+fn validate_image(image: &[u8]) -> io::Result<()> {
+    if image.len() < HEADER
+        || &image[..6] != b".eif\0\x04"
+        || image[6..8] != PCIE_VIRTIO.to_be_bytes()
+    {
+        return Err(invalid("expected a x86_64 v4 PCIe virtio EIF"));
+    }
+    let count = u16::from_be_bytes([image[26], image[27]]) as usize;
+    if !(1..=32).contains(&count) {
+        return Err(invalid("invalid EIF section count"));
+    }
+    let field = |pos| u64::from_be_bytes(image[pos..pos + 8].try_into().unwrap()) as usize;
+    let mut end = HEADER;
+    for i in 0..count {
+        let offset = field(28 + 8 * i);
+        let size = field(284 + 8 * i);
+        if offset != end
+            || image.len() - end < 12
+            || field(offset + 4) != size
+            || size > image.len() - end - 12
+        {
+            return Err(invalid("invalid EIF section bounds"));
+        }
+        end += 12 + size;
+    }
+    if end != image.len() {
+        return Err(invalid("unaccounted bytes after EIF sections"));
+    }
+    Ok(())
+}
+
 impl Plan {
+    #[cfg(test)]
     fn new(cpus: u8, ram_mib: u32, image: &[u8]) -> io::Result<Self> {
+        validate_image(image)?;
+        Self::for_ram(cpus, ram_mib, image.len())
+    }
+
+    fn for_ram(cpus: u8, ram_mib: u32, image_len: usize) -> io::Result<Self> {
         if cpus == 0 || ram_mib == 0 || !ram_mib.is_multiple_of(2) {
             return Err(invalid("expected vCPUs and a positive multiple of 2 MiB"));
         }
         let bytes = ram_mib as usize * MIB;
         let low = bytes.min(LOW_LIMIT);
-        if image.len() > low
-            || image.len() < HEADER
-            || &image[..6] != b".eif\0\x04"
-            || image[6..8] != PCIE_VIRTIO.to_be_bytes()
-        {
-            return Err(invalid("expected a fitting x86_64 v4 PCIe virtio EIF"));
-        }
-        let count = u16::from_be_bytes([image[26], image[27]]) as usize;
-        if !(1..=32).contains(&count) {
-            return Err(invalid("invalid EIF section count"));
-        }
-        let field = |pos| u64::from_be_bytes(image[pos..pos + 8].try_into().unwrap()) as usize;
-        let mut end = HEADER;
-        for i in 0..count {
-            let offset = field(28 + 8 * i);
-            let size = field(284 + 8 * i);
-            if offset != end
-                || image.len() - end < 12
-                || field(offset + 4) != size
-                || size > image.len() - end - 12
-            {
-                return Err(invalid("invalid EIF section bounds"));
-            }
-            end += 12 + size;
-        }
-        if end != image.len() {
-            return Err(invalid("unaccounted bytes after EIF sections"));
+        if image_len > low {
+            return Err(invalid("EIF exceeds low RAM"));
         }
         let mut regions = vec![Region { base: 0, len: low }];
         if bytes > low {

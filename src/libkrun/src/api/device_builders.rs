@@ -1,3 +1,9 @@
+#[cfg(all(
+    feature = "aws-nitro-sandbox",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+use super::sandbox::config::{SandboxDevices, Timeouts};
 use std::collections::HashMap;
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 use std::ffi::CString;
@@ -18,6 +24,12 @@ use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicI32;
 use std::sync::{Arc, Mutex};
+#[cfg(all(
+    feature = "aws-nitro-sandbox",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+use std::time::Duration;
 
 use crate::vmm::Vmm;
 #[cfg(all(
@@ -364,9 +376,32 @@ pub trait AttachDevice<'vmm>: sealed::Device + Send + 'vmm {
 mod sealed {
     use super::{ConfigurationError, DeviceRequirements, EventManager, IrqChip, Vmm};
 
-    pub trait Device {}
+    pub trait Device {
+        #[cfg(all(
+            feature = "aws-nitro-sandbox",
+            target_os = "linux",
+            target_arch = "x86_64"
+        ))]
+        fn into_sandbox_block(self: Box<Self>) -> Result<super::BlockDevice, ConfigurationError> {
+            Err(ConfigurationError::invalid_arg(
+                "devices",
+                "Nitro Sandboxes support block devices only",
+            ))
+        }
+    }
 
     pub trait Sealed {
+        #[cfg(all(
+            feature = "aws-nitro-sandbox",
+            target_os = "linux",
+            target_arch = "x86_64"
+        ))]
+        fn take_sandbox_devices(
+            &mut self,
+        ) -> Result<Option<super::SandboxDevices>, ConfigurationError> {
+            Ok(None)
+        }
+
         /// Collect requirements from all devices (called before guest memory creation).
         fn requirements(&self) -> Vec<DeviceRequirements>;
 
@@ -390,7 +425,7 @@ mod sealed {
 }
 
 /// A device manager that owns a set of devices and knows how to attach them
-/// to a VM using a specific transport (MMIO or PCI).
+/// to a VM using a specific transport.
 ///
 /// This trait is sealed — only libkrun-provided managers can implement it.
 /// The seal may be lifted in a future major version.
@@ -401,6 +436,91 @@ pub trait DeviceManager<'vmm>: sealed::Sealed + Send + 'vmm {
     fn add(&mut self, device: impl AttachDevice<'vmm>)
     where
         Self: Sized;
+}
+
+/// Virtio devices served by the parent of a direct-mode Nitro Sandbox.
+/// Add block devices in registration order. Unsupported device types
+/// are rejected when building the VM.
+#[cfg(all(
+    feature = "aws-nitro-sandbox",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+#[derive(Default)]
+pub struct NitroSandboxDeviceManager<'vmm> {
+    devices: Vec<Box<dyn AttachDevice<'vmm> + 'vmm>>,
+    timeouts: Timeouts,
+}
+
+#[cfg(all(
+    feature = "aws-nitro-sandbox",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+impl<'vmm> NitroSandboxDeviceManager<'vmm> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Maximum wait for all disks to negotiate after launch (default 60 s).
+    /// Zero disables the deadline.
+    pub fn set_activation_timeout_ms(&mut self, ms: u32) {
+        self.timeouts.activation = (ms != 0).then(|| Duration::from_millis(ms.into()));
+    }
+
+    /// Maximum wait for termination after a disk reset (default 5 s).
+    /// Zero rejects a reset immediately.
+    pub fn set_poweroff_timeout_ms(&mut self, ms: u32) {
+        self.timeouts.poweroff = Duration::from_millis(ms.into());
+    }
+}
+
+#[cfg(all(
+    feature = "aws-nitro-sandbox",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+impl<'vmm> DeviceManager<'vmm> for NitroSandboxDeviceManager<'vmm> {
+    fn add(&mut self, device: impl AttachDevice<'vmm>) {
+        self.devices.push(Box::new(device));
+    }
+}
+
+#[cfg(all(
+    feature = "aws-nitro-sandbox",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+impl sealed::Sealed for NitroSandboxDeviceManager<'_> {
+    fn take_sandbox_devices(&mut self) -> Result<Option<SandboxDevices>, ConfigurationError> {
+        let blocks = self
+            .devices
+            .drain(..)
+            .map(|device| device.into_sandbox_block())
+            .collect::<Result<_, _>>()?;
+        Ok(Some(SandboxDevices {
+            blocks,
+            timeouts: std::mem::take(&mut self.timeouts),
+        }))
+    }
+
+    fn requirements(&self) -> Vec<DeviceRequirements> {
+        Vec::new()
+    }
+
+    fn attach_all(
+        self: Box<Self>,
+        _vmm: &mut Vmm,
+        _event_manager: &mut EventManager,
+        _intc: IrqChip,
+        _vcpu_count: u8,
+    ) -> Result<(), ConfigurationError> {
+        Err(ConfigurationError::conflicting(
+            "devices",
+            "payload",
+            "Nitro Sandbox devices require an EIF",
+        ))
+    }
 }
 
 /// Device manager using the virtio-mmio transport.
@@ -1846,7 +1966,16 @@ impl BlockDevice {
 }
 
 #[cfg(feature = "blk")]
-impl sealed::Device for BlockDevice {}
+impl sealed::Device for BlockDevice {
+    #[cfg(all(
+        feature = "aws-nitro-sandbox",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    fn into_sandbox_block(self: Box<Self>) -> Result<BlockDevice, ConfigurationError> {
+        Ok(*self)
+    }
+}
 
 #[cfg_attr(feature = "ffi", ffier::export(cfg = "feature = \"blk\""))]
 #[cfg_attr(not(feature = "ffi"), cfg(feature = "blk"))]

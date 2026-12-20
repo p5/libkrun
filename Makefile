@@ -81,6 +81,9 @@ FFI ?= 1
 ifeq ($(FFI),1)
     FEATURE_FLAGS += --features ffi
 endif
+ifeq ($(AWS_NITRO_SANDBOX),1)
+    FEATURE_FLAGS += --features aws-nitro-sandbox
+endif
 ifeq ($(AWS_NITRO),1)
 	VARIANT = -awsnitro
 	FEATURE_FLAGS += --features aws-nitro,net
