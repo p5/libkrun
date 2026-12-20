@@ -1,13 +1,30 @@
 # Nitro Sandbox backend
 
-The Nitro Sandbox backend supports Linux x86_64 and aarch64. It runs a prebuilt EIF
-in direct mode with dedicated CPUs, static memory on node zero and
-optional disks. **The parent can read and modify guest memory.** Direct
-mode does not provide attestation. This path is separate from the classic
-`aws-nitro` payload and its vsock-based application launcher.
+The Nitro Sandbox backend runs a prebuilt EIF on Linux x86_64 and aarch64
+with dedicated CPUs, static memory on node zero and optional disks. It is
+separate from the classic `aws-nitro` payload and its vsock application launcher.
+
+## Choosing an isolation mode
+
+Choose the mode when loading the image. Both loaders use the same EIF format.
+The backend never retries a confidential launch in direct mode.
+
+| Mode | Rust | C | Parent access |
+| --- | --- | --- | --- |
+| Direct | `Payload::load_eif` | `krun_payload_load_eif` | The parent can read and modify guest RAM. No attestation. |
+| Confidential | `Payload::load_confidential_eif` | `krun_payload_load_confidential_eif` | Each disk uses a separate shared device memory buffer (DMB). Guest RAM is private after donation. |
+
+For confidential disks use a guest kernel with the virtio DMB patches
+(such as Amazon Linux 2023 kernel 6.18.65-135.196). The driver must report
+both `VIRTIO_F_IOMMU_PLATFORM` and `VIRTIO_F_DMB` in the negotiated features.
+The platform DMA bit alone does not establish that the guest uses DMB offsets.
+Reserve 16 MiB per disk from the parent's Nitro pool in addition to guest
+RAM and the 2 MiB information page. Diskless guests allocate no DMBs.
+For guest attestation enable the NSM driver (`CONFIG_NSM`) and use
+`/dev/nsm` inside the guest. See the [security model](security-model.md).
 
 Use disposable test images on a sandbox-capable EC2 parent.
-Confidential mode, serial console capture, network devices, snapshots,
+Serial console capture, network devices, snapshots,
 pause/resume, live reset and hotplug are unsupported.
 
 ## Parent driver
@@ -31,7 +48,9 @@ The sandbox backend needs no classic enclave launcher or guest agent.
 
 Enable the libkrun feature `aws-nitro-sandbox` or use `make debug AWS_NITRO_SANDBOX=1`
 for the workspace build. Run each sandbox in a
-dedicated worker process because `run_and_exit` exits the caller.
+dedicated worker process because `run_and_exit` exits the caller. The Rust
+and C examples use confidential mode. For direct mode choose the direct
+loader from the table above and use the ordinary device manager `add` method.
 
 ```rust
 use std::path::Path;
@@ -42,7 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     disk.set_sync_mode(SyncMode::Full);
     let mut devices = NitroSandboxDeviceManager::new();
     devices.add(disk);
-    let payload = Payload::load_eif(Path::new("guest.eif"))?;
+    let payload = Payload::load_confidential_eif(Path::new("guest.eif"))?;
     let mut builder = VmmBuilder::new();
     builder.payload(payload).devices(devices).vcpus(2)?.ram_mib(1024)?;
     builder.build()?.run_and_exit()?
@@ -64,7 +83,8 @@ Build the kernel with `CONFIG_EFI_STUB=y`. The firmware reserves the gap
 between low and high RAM for devices. The driver reports the image load
 offset relative to the first RAM region. On Graviton the image and its
 offset must fit in the first 1 GiB even when the sandbox has more RAM.
-Both architectures use the same VM creation flags for this profile (`0x0242`).
+On both architectures the VM creation flags are `0x0242` for direct mode
+and `0x0240` for confidential mode. Debug mode is disabled.
 
 The payload owns a copy of the EIF. The builder checks RAM fit, device types
 and incompatible options. Omit `.devices(...)` for a diskless boot. Call
@@ -112,7 +132,7 @@ and the payload. Set CPU count and RAM on the builder before building.
 
 bool configure_sandbox(KrunVmmBuilder builder, KrunError *error)
 {
-    KrunPayload payload = krun_payload_load_eif(KRUN_PATH("guest.eif"), error);
+    KrunPayload payload = krun_payload_load_confidential_eif(KRUN_PATH("guest.eif"), error);
     if (!payload)
         return false;
     KrunBlockDevice disk = krun_block_device_new(
@@ -151,13 +171,16 @@ On failure, inspect the error and release it with `krun_error_destroy`.
    the original bytes. A simulated info page tests two devices by UID.
 3. On a supported parent, record the driver version, free slots, CPU pool
    and reserved contiguous memory. Use Firecracker as a control with the
-   same EIF and hardware settings. Test diskless boot and shutdown first.
+   same EIF and hardware settings in each mode. Test diskless boot and shutdown first.
    On Graviton test both 1024 and 1026 MiB to exercise the first split
    above the low RAM limit. On x86_64 use 2048 and 2050 MiB.
    Next, have guest A write a fresh marker, fsync, unmount and power off.
    Have guest B verify it after reattaching the disk. Check a fresh disk as
    a negative control. Compare resource counters after repeated launches,
-   startup failures and forced stops. Treat an exit code alone as inconclusive.
+   startup failures and forced stops. In confidential mode check that the
+   guest binds a DMB per disk and can request an NSM attestation document.
+   Verify the document and expected EIF measurements outside the parent.
+   In direct mode check that the guest has no NSM. Treat an exit code alone as inconclusive.
 
 ## Firecracker reference
 
@@ -174,8 +197,3 @@ runtime dependency.
 | `nitro_enclave/info_page.rs` | `transport.rs` uses volatile reads for the header, directory entries and matching device record. |
 | `devices/virtio/transport/nitro_enclave.rs` | `transport.rs` registers kick, call and info events. `events.rs` waits for DRIVER_OK and handles shutdown resets. |
 | `device_manager/nitro_enclave.rs` | `runtime.rs` hands queue zero to libkrun's existing block worker and stops it before releasing RAM. |
-
-The API currently lives in libkrun itself to keep the first experiment
-independent of the classic enclave crate. A future multi-queue transport
-needs queue-specific interrupt routing. Confidential mode additionally
-requires dedicated device buffers and a compatible guest kernel.

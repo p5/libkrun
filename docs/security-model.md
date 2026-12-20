@@ -64,9 +64,15 @@ They do not authenticate local host clients.
 
 ---
 
-## Nitro Sandboxes in direct mode
+## Nitro Sandboxes
 
-The parent can read and modify guest RAM. Direct mode provides no attestation.
+In direct mode the parent can read and modify guest RAM. There is no attestation.
+In confidential mode Nitro isolates donated guest RAM. The parent still chooses
+the EIF, controls VM lifetime and can inspect or modify device data. Protect
+sensitive I/O inside the guest. Before releasing secrets, verify a fresh NSM
+attestation document against the expected EIF measurements. Those measurements
+do not cover attached disks. The library does not perform remote verification.
+
 Authenticate EIFs independently and select disk paths from trusted host
 configuration. A writable disk grants the guest permission to change its
 contents. Prefer read-only base disks and isolate each guest's writable files.

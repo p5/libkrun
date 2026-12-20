@@ -11,7 +11,7 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use super::transport::{AddDevice, InfoEvent, Notification};
-use super::{MIB, PCIE_VIRTIO, Plan, invalid};
+use super::{MIB, Mode, PCIE_VIRTIO, Plan, invalid};
 
 const ALIGN: usize = 2 * MIB;
 const DIRECT: u32 = 1 << 1;
@@ -264,12 +264,27 @@ impl Driver for Linux {
     }
 }
 
+pub(super) enum Dma<'a> {
+    Direct(&'a [Mapping]),
+    Buffer(&'a Mapping),
+}
+
+impl<'a> Dma<'a> {
+    pub(super) fn buffer(&self) -> Option<&'a Mapping> {
+        match self {
+            Self::Direct(_) => None,
+            Self::Buffer(mapping) => Some(mapping),
+        }
+    }
+}
+
 // Close the VM before releasing any memory registered with it, including
 // when an intermediate ioctl fails.
 pub(super) struct Machine {
     pub(super) vm: OwnedFd,
     pub(super) info: Mapping,
-    pub(super) ram: Vec<Mapping>,
+    ram: Vec<Mapping>,
+    buffers: Option<Vec<Mapping>>,
 }
 
 impl Machine {
@@ -278,7 +293,10 @@ impl Machine {
         if driver.supported()? & flags != flags {
             return Err(invalid("driver lacks PCIe virtio support"));
         }
-        let vm = driver.create(flags | DIRECT)?;
+        let vm = driver.create(match plan.mode {
+            Mode::Direct => flags | DIRECT,
+            Mode::Confidential => flags,
+        })?;
         for _ in 0..plan.cpus {
             driver.configure(&vm, Command::AddVcpu(&mut 0))?;
         }
@@ -287,6 +305,7 @@ impl Machine {
             vm,
             info,
             ram: Vec::new(),
+            buffers: (plan.mode == Mode::Confidential).then(Vec::new),
         };
         driver.configure(
             &machine.vm,
@@ -323,7 +342,35 @@ impl Machine {
             machine.ram.push(mapping);
             driver.configure(&machine.vm, Command::SetMemory(&mut args))?;
         }
+        if plan.mode == Mode::Confidential {
+            for region in &machine.ram {
+                // Donation revokes parent access. Mirror that restriction in the host mappings.
+                if unsafe { libc::mprotect(region.addr.cast(), region.len, libc::PROT_NONE) } != 0 {
+                    return Err(Error::last_os_error());
+                }
+            }
+        }
         Ok(machine)
+    }
+
+    pub(super) fn allocate_buffers(
+        &mut self,
+        driver: &impl Driver,
+        count: usize,
+    ) -> io::Result<()> {
+        if let Some(buffers) = &mut self.buffers {
+            for _ in 0..count {
+                buffers.push(driver.allocate(16 * MIB, true)?);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn dma(&self, index: usize) -> Dma<'_> {
+        match &self.buffers {
+            Some(buffers) => Dma::Buffer(&buffers[index]),
+            None => Dma::Direct(&self.ram),
+        }
     }
 
     pub(super) fn start(&self, driver: &impl Driver) -> io::Result<()> {
@@ -356,8 +403,16 @@ pub(super) mod tests {
         peer: RefCell<Option<UnixStream>>,
         mappings: RefCell<Vec<File>>,
         offset: Option<u64>,
+        confidential: bool,
     }
     impl Recorder {
+        pub(crate) fn new(mode: Mode) -> Self {
+            Self {
+                confidential: mode == Mode::Confidential,
+                ..Self::default()
+            }
+        }
+
         fn assert_released(&self) {
             if let Some(mut peer) = self.peer.take() {
                 // Parallel tests can briefly inherit the descriptor between fork and exec.
@@ -389,7 +444,7 @@ pub(super) mod tests {
             Ok(PCIE_VIRTIO.into())
         }
         fn create(&self, flags: u32) -> io::Result<OwnedFd> {
-            assert_eq!(flags, 0x242);
+            assert_eq!(flags, if self.confidential { 0x240 } else { 0x242 });
             self.call(0x30)?;
             let (vm, peer) = UnixStream::pair()?;
             self.peer.replace(Some(peer));
@@ -440,6 +495,7 @@ pub(super) mod tests {
                 Command::AddDevice(device) => {
                     assert_eq!((device.kind, device.queues), (2, 1));
                     assert_eq!(device.features[4] & 1, 1);
+                    device.check_buffer(self.confidential);
                     device.uid = 42;
                     device.vectors[0].msix_entry = 5;
                     device.vectors[0].doorbell = 9;
@@ -548,6 +604,33 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn confidential_devices_get_distinct_buffers_and_release_them_on_failure() {
+        let image = fixture();
+        let plan = Plan::for_ram(1, 2, image.len(), Mode::Confidential).unwrap();
+        let driver = Recorder::new(plan.mode);
+        let mut machine = Machine::prepare(&driver, &plan, &image).unwrap();
+        machine.allocate_buffers(&driver, 2).unwrap();
+        let first = machine.dma(0).buffer().unwrap();
+        let second = machine.dma(1).buffer().unwrap();
+        assert_eq!(first.len, 16 * MIB);
+        assert_ne!(first.addr, second.addr);
+        assert_ne!(first.addr, machine.ram[0].addr);
+        assert_ne!(second.addr, machine.ram[0].addr);
+        machine.start(&driver).unwrap();
+        drop(machine);
+        driver.assert_released();
+
+        let bad = Recorder {
+            fail: Some(10),
+            ..Recorder::new(plan.mode)
+        };
+        let mut machine = Machine::prepare(&bad, &plan, &image).unwrap();
+        assert!(machine.allocate_buffers(&bad, 2).is_err());
+        drop(machine);
+        bad.assert_released();
+    }
+
+    #[test]
     fn register_before_boot() {
         use super::super::transport::{Events, register};
         let image = fixture();
@@ -559,9 +642,9 @@ pub(super) mod tests {
             call: 11,
             info: 12,
         };
-        assert!(register(&driver, &machine.vm, 1 << 32, &[0; 257], events()).is_err());
+        assert!(register(&driver, &machine.vm, 1 << 32, &[0; 257], events(), None).is_err());
         assert_eq!(
-            register(&driver, &machine.vm, 1 << 32, &[0; 57], events()).unwrap(),
+            register(&driver, &machine.vm, 1 << 32, &[0; 57], events(), None).unwrap(),
             42
         );
         machine.start(&driver).unwrap();
@@ -571,7 +654,7 @@ pub(super) mod tests {
                 ..Default::default()
             };
             let vm = Machine::prepare(&bad, &plan, &image).unwrap();
-            assert!(register(&bad, &vm.vm, 1 << 32, &[0; 57], events()).is_err());
+            assert!(register(&bad, &vm.vm, 1 << 32, &[0; 57], events(), None).is_err());
             drop(vm);
             bad.assert_released();
         }

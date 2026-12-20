@@ -14,6 +14,9 @@ use super::{
 
 pub(super) trait Workspace {
     fn event(&self) -> RawFd;
+    fn buffer_len(&self) -> Option<usize> {
+        None
+    }
     fn negotiation(&self) -> (u64, u64, u16);
     fn activate(&mut self, queue: &Ready) -> io::Result<()>;
     fn drain(&self) -> io::Result<()>;
@@ -32,7 +35,7 @@ fn update(
     page: VolatileSlice<'_>,
 ) -> io::Result<Transition> {
     let (uid, offered, max) = disk.negotiation();
-    let next = ready(page, uid, offered, max, plan)?;
+    let next = ready(page, uid, offered, max, plan, disk.buffer_len())?;
     if active.is_some() {
         if next.is_none() {
             return Ok(Transition::Reset);

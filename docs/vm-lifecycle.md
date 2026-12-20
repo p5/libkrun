@@ -49,6 +49,7 @@ The `Payload` specifies what kernel or firmware image the VM boots into:
 - **`Payload::load_external(kernel_path, format, initrd_path, cmdline)`** (C API: `krun_payload_load_external`): Boots a kernel from a host path. `format` is a `KernelFormat` and `initrd_path` is an `Option<&Path>`.
 - **`Payload::load_firmware(path, cmdline)`** (C API: `krun_payload_load_firmware`): Boots UEFI firmware (e.g. OVMF / EDK2).
 - **`Payload::load_eif(path)`** boots a [Nitro Sandbox](nitro-sandbox.md) in direct mode.
+- **`Payload::load_confidential_eif(path)`** boots a Nitro Sandbox with private guest RAM.
 - **`Payload::nitro_enclave(...)`**: Boots an AWS Nitro Enclave image.
 
 ## 2. Guest Init & Filesystem Overlay
@@ -132,7 +133,7 @@ Building the `VmmBuilder` produces a `Vmm` instance:
   Run the event loop with `vmm.run_and_exit()` in Rust or `krun_vmm_run_and_exit(vmm, &err)` in C.
   Guest shutdown normally exits the host process with the guest's exit status.
   The classic Nitro launcher obtains the application status through its guest agent.
-  A direct-mode [Nitro Sandbox](nitro-sandbox.md) reports VM termination only.
+  A [Nitro Sandbox](nitro-sandbox.md) reports VM termination only.
   Its worker exits with 0 for normal termination and 1 for event loop errors.
   A fatal event loop error runs the VM's exit observers and exits the host process with status 1, even if the guest already reported an exit status.
   `vmm.run_and_exit()` returns a `StartError` only if the VM fails to start, for example when launching a Nitro enclave.

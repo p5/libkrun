@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Direct-mode Nitro Sandboxes on Linux x86_64 and aarch64.
+//! Nitro Sandboxes on Linux x86_64 and aarch64.
 
 #[cfg(feature = "aws-nitro-sandbox")]
 pub(crate) mod config;
@@ -38,7 +38,14 @@ struct Region {
     len: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Direct,
+    Confidential,
+}
+
 struct Plan {
+    mode: Mode,
     cpus: u8,
     regions: Vec<Region>,
 }
@@ -80,10 +87,10 @@ impl Plan {
     #[cfg(test)]
     fn new(cpus: u8, ram_mib: u32, image: &[u8]) -> io::Result<Self> {
         validate_image(image)?;
-        Self::for_ram(cpus, ram_mib, image.len())
+        Self::for_ram(cpus, ram_mib, image.len(), Mode::Direct)
     }
 
-    fn for_ram(cpus: u8, ram_mib: u32, image_len: usize) -> io::Result<Self> {
+    fn for_ram(cpus: u8, ram_mib: u32, image_len: usize, mode: Mode) -> io::Result<Self> {
         if cpus == 0 || ram_mib == 0 || !ram_mib.is_multiple_of(2) {
             return Err(invalid("expected vCPUs and a positive multiple of 2 MiB"));
         }
@@ -102,7 +109,11 @@ impl Plan {
                 len: bytes - low,
             });
         }
-        Ok(Self { cpus, regions })
+        Ok(Self {
+            mode,
+            cpus,
+            regions,
+        })
     }
 }
 

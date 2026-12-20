@@ -11,7 +11,7 @@ use crate::NitroConfig;
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-use super::sandbox::config::SandboxImage;
+use super::sandbox::{Mode, config::SandboxImage};
 
 pub(crate) enum PayloadKind {
     Kernel {
@@ -176,7 +176,22 @@ impl Payload {
     ))]
     pub fn load_eif(path: &Path) -> Result<Self, PayloadError> {
         Ok(Self {
-            kind: PayloadKind::NitroSandbox(SandboxImage::load(path)?),
+            kind: PayloadKind::NitroSandbox(SandboxImage::load(path, Mode::Direct)?),
+            cmdline: String::new(),
+        })
+    }
+
+    /// Load a v4 PCIe virtio EIF for a confidential Nitro Sandbox.
+    /// The guest kernel must support device memory buffers for virtio I/O.
+    /// The parent can observe device traffic. This never falls back to direct mode.
+    #[cfg(all(
+        feature = "aws-nitro-sandbox",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub fn load_confidential_eif(path: &Path) -> Result<Self, PayloadError> {
+        Ok(Self {
+            kind: PayloadKind::NitroSandbox(SandboxImage::load(path, Mode::Confidential)?),
             cmdline: String::new(),
         })
     }

@@ -4,16 +4,30 @@
 use std::io;
 use std::mem::offset_of;
 use std::os::fd::{OwnedFd, RawFd};
+use std::ptr;
 
 use vm_memory::{ByteValued, Bytes, VolatileSlice};
 
-use super::driver::{Command, Driver};
+use super::driver::{Command, Driver, Mapping};
 use super::{Plan, invalid};
 
 const BLOCK: u32 = 2;
 const MAX_QUEUES: usize = 64;
 const CONFIG_SIZE: usize = 256;
 const VERSION_1: u64 = 1 << 32;
+const IOMMU_PLATFORM: u64 = 1 << 33;
+const VIRTIO_F_DMB: u64 = 1 << 42;
+const VIRTIO_SHMEM_ID_DMB: u8 = 2;
+
+#[repr(C)]
+struct SharedRegion {
+    id: u8,
+    reserved: [u8; 7],
+    addr: u64,
+    size: u64,
+}
+
+const _: () = assert!(size_of::<SharedRegion>() == 24);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -41,6 +55,23 @@ pub(super) struct AddDevice {
 }
 
 const _: () = assert!(size_of::<AddDevice>() == 872);
+
+#[cfg(test)]
+impl AddDevice {
+    pub(super) fn check_buffer(&self, confidential: bool) {
+        assert_eq!(self.features[4] & 2 != 0, confidential);
+        assert_eq!(self.region_count, u32::from(confidential));
+        assert_eq!(self.regions != 0, confidential);
+        if confidential {
+            // The fake driver inspects the record during the synchronous ioctl.
+            let region = unsafe { &*(self.regions as *const SharedRegion) };
+            assert_eq!(region.id, 2);
+            assert_eq!(region.reserved, [0; 7]);
+            assert_ne!(region.addr, 0);
+            assert_eq!(region.size, 16 << 20);
+        }
+    }
+}
 
 #[repr(C)]
 pub(super) struct Notification {
@@ -77,6 +108,7 @@ pub(super) fn register(
     features: u64,
     config: &[u8],
     events: Events,
+    buffer: Option<&Mapping>,
 ) -> io::Result<u64> {
     if config.len() > CONFIG_SIZE || features & VERSION_1 == 0 {
         return Err(invalid("unsupported Nitro block configuration"));
@@ -96,7 +128,20 @@ pub(super) fn register(
         vectors: [Vector::default(); MAX_QUEUES],
     };
     request.config[..config.len()].copy_from_slice(config);
-    request.features[..8].copy_from_slice(&features.to_le_bytes());
+    // The kernel copies the pointed-to record synchronously in NE_ADD_DEVICE.
+    let shared = buffer.map(|mapping| SharedRegion {
+        id: VIRTIO_SHMEM_ID_DMB,
+        reserved: [0; 7],
+        addr: mapping.addr as u64,
+        size: mapping.len as u64,
+    });
+    let mut offered = features;
+    if let Some(region) = &shared {
+        request.region_count = 1;
+        request.regions = ptr::from_ref(region) as u64;
+        offered |= IOMMU_PLATFORM;
+    }
+    request.features[..8].copy_from_slice(&offered.to_le_bytes());
     driver.configure(vm, Command::AddDevice(&mut request))?;
     let uid = request.uid;
     let vector = request.vectors[0];
@@ -257,6 +302,7 @@ pub(super) fn ready(
     offered: u64,
     max_size: u16,
     plan: &Plan,
+    buffer_len: Option<usize>,
 ) -> io::Result<Option<Ready>> {
     let Some(record) = find_device(page, uid)? else {
         return Ok(None);
@@ -268,7 +314,18 @@ pub(super) fn ready(
     if status & DRIVER_OK == 0 {
         return Ok(None);
     }
-    let features = record.driver_features;
+    let mut features = record.driver_features;
+    if buffer_len.is_some() {
+        // IOMMU_PLATFORM alone does not tell us that the guest uses buffer offsets.
+        // The Nitro guest driver enables those only after negotiating VIRTIO_F_DMB.
+        let required = IOMMU_PLATFORM | VIRTIO_F_DMB;
+        if features & required != required {
+            return Err(invalid(
+                "confidential block requires VIRTIO_F_IOMMU_PLATFORM and VIRTIO_F_DMB",
+            ));
+        }
+        features &= !required;
+    }
     let queue = record.queues[0];
     if status & READY_STATUS != READY_STATUS
         || features & !offered != 0
@@ -285,15 +342,18 @@ pub(super) fn ready(
     }
     let n = u64::from(size);
     let ring = |start: u64, align: u64, len: u64| {
-        if !start.is_multiple_of(align)
-            || !plan.regions.iter().any(|r| {
-                start >= r.base as u64
-                    && start
-                        .checked_add(len)
-                        .is_some_and(|end| end <= (r.base + r.len) as u64)
-            })
-        {
-            return Err(invalid("queue outside guest RAM or misaligned"));
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| invalid("queue address overflow"))?;
+        let in_bounds = match buffer_len {
+            Some(size) => end <= size as u64,
+            None => plan
+                .regions
+                .iter()
+                .any(|r| start >= r.base as u64 && end <= (r.base + r.len) as u64),
+        };
+        if !start.is_multiple_of(align) || !in_bounds {
+            return Err(invalid("queue outside device DMA memory or misaligned"));
         }
         Ok(start)
     };
@@ -309,7 +369,7 @@ pub(super) fn ready(
 
 #[cfg(test)]
 mod tests {
-    use super::super::fixture;
+    use super::super::{MIB, Mode, fixture};
     use super::*;
     #[test]
     fn selects_only_the_requested_device() {
@@ -335,10 +395,7 @@ mod tests {
         assert!(find_device(page.as_mut_slice().into(), 42).is_err());
     }
 
-    #[test]
-    fn decodes_single_queue_and_rejects_invalid_records() {
-        let plan = Plan::new(2, 3072, &fixture()).unwrap();
-        let parse = |page: &mut [u8]| ready(page.into(), 42, VERSION_1, 256, &plan);
+    fn block_mirror() -> Vec<u8> {
         let mut page = vec![0u8; 4096];
         page[..4].copy_from_slice(b"NICS");
         page[8] = 1;
@@ -346,6 +403,53 @@ mod tests {
         page[20..24].copy_from_slice(&256u32.to_le_bytes());
         page[24..32].copy_from_slice(&2344u64.to_le_bytes());
         page[32] = 42;
+        page
+    }
+
+    #[test]
+    fn confidential_queue_requires_buffer_dma_and_fits_one_buffer() {
+        let plan = Plan::for_ram(1, 64, 0, Mode::Confidential).unwrap();
+        let parse = |page: &mut [u8]| ready(page.into(), 42, VERSION_1, 256, &plan, Some(2 * MIB));
+        let mut page = block_mirror();
+        let m = 384;
+        for (field, value) in [(18, 1), (20, 15), (24, 8), (28, 1)] {
+            page[m + field] = value;
+        }
+        for (field, addr) in [(32, 4096u64), (40, 8192), (48, 12288)] {
+            page[m + field..m + field + 8].copy_from_slice(&addr.to_le_bytes());
+        }
+        let flags = 256 + offset_of!(DeviceRecord, driver_features);
+        for bits in [0, IOMMU_PLATFORM, VIRTIO_F_DMB] {
+            page[flags..flags + 8].copy_from_slice(&(VERSION_1 | bits).to_le_bytes());
+            assert!(parse(&mut page).is_err());
+        }
+        let negotiated = VERSION_1 | IOMMU_PLATFORM | VIRTIO_F_DMB;
+        page[flags..flags + 8].copy_from_slice(&negotiated.to_le_bytes());
+        assert_eq!(parse(&mut page).unwrap().unwrap().features, VERSION_1);
+        let direct = Plan::new(1, 64, &fixture()).unwrap();
+        assert!(
+            ready(
+                page.as_mut_slice().into(),
+                42,
+                VERSION_1,
+                256,
+                &direct,
+                None
+            )
+            .is_err()
+        );
+        for field in [32, 40, 48] {
+            let mut bad = page.clone();
+            bad[m + field..m + field + 8].copy_from_slice(&(2 * MIB as u64 - 16).to_le_bytes());
+            assert!(parse(&mut bad).is_err());
+        }
+    }
+
+    #[test]
+    fn decodes_single_queue_and_rejects_invalid_records() {
+        let plan = Plan::new(2, 3072, &fixture()).unwrap();
+        let parse = |page: &mut [u8]| ready(page.into(), 42, VERSION_1, 256, &plan, None);
+        let mut page = block_mirror();
         assert_eq!(parse(&mut page).unwrap(), None);
         let m = 384;
         for (field, value) in [(18, 1), (20, 15), (24, 8), (28, 1), (2084, 1)] {

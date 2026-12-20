@@ -1778,6 +1778,58 @@
           }
         },
         {
+          "name": "load_confidential_eif",
+          "doc": [
+            " Load a v4 PCIe virtio EIF for a confidential Nitro Sandbox.",
+            " The guest kernel must support device memory buffers for virtio I/O.",
+            " The parent can observe device traffic. This never falls back to direct mode."
+          ],
+          "receiver": "none",
+          "params": [
+            {
+              "name": "path",
+              "param_kind": "regular",
+              "type": "Path",
+              "ref_kind": "shared"
+            }
+          ],
+          "ret": {
+            "return_kind": "result",
+            "ok": {
+              "type": "Payload"
+            },
+            "err_type": "PayloadError",
+            "c_convention": "handle_or_null"
+          },
+          "ffi_name": "krun_payload_load_confidential_eif",
+          "cfg": {
+            "kind": "all",
+            "value": [
+              {
+                "kind": "feature",
+                "value": "aws-nitro-sandbox"
+              },
+              {
+                "kind": "target_os",
+                "value": "linux"
+              },
+              {
+                "kind": "any",
+                "value": [
+                  {
+                    "kind": "target_arch",
+                    "value": "x86_64"
+                  },
+                  {
+                    "kind": "target_arch",
+                    "value": "aarch64"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
           "name": "nitro_enclave",
           "receiver": "none",
           "params": [

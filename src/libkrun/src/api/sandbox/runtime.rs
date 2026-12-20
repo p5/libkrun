@@ -11,7 +11,7 @@ use vm_memory::{GuestAddress, GuestMemoryMmap, GuestRegionMmap, mmap::MmapRegion
 use super::{
     Plan,
     config::Sandbox,
-    driver::{Driver, Linux, Machine},
+    driver::{Dma, Driver, Linux, Machine, Mapping},
     events::{self, Workspace},
     invalid,
     transport::{self, Events, Ready},
@@ -21,13 +21,15 @@ use crate::api::BlockDevice;
 impl Sandbox {
     pub(crate) fn run(self) -> io::Result<i32> {
         let driver = Linux::open("/dev/nitro_enclaves")?;
-        let machine = Machine::prepare(&driver, &self.plan, &self.image)?;
+        let mut machine = Machine::prepare(&driver, &self.plan, &self.image)?;
         drop(self.image);
+        machine.allocate_buffers(&driver, self.devices.blocks.len())?;
         let disks = self
             .devices
             .blocks
             .into_iter()
-            .map(|device| Disk::attach(device, &machine, &self.plan, &driver))
+            .enumerate()
+            .map(|(index, device)| Disk::attach(device, &machine, &self.plan, &driver, index))
             .collect::<io::Result<Vec<_>>>()?;
         machine.start(&driver)?;
         if let Err(error) = events::run(&machine, &self.plan, disks, self.devices.timeouts) {
@@ -40,7 +42,7 @@ impl Sandbox {
 
 struct Disk<'a> {
     block: Block,
-    machine: &'a Machine,
+    dma: Dma<'a>,
     plan: &'a Plan,
     kick: Arc<EventFd>,
     call: Arc<EventFd>,
@@ -54,6 +56,7 @@ impl<'a> Disk<'a> {
         machine: &'a Machine,
         plan: &'a Plan,
         driver: &impl Driver,
+        index: usize,
     ) -> io::Result<Self> {
         let block = config.into_block()?;
         if block.queue_config().len() != 1 {
@@ -75,10 +78,18 @@ impl<'a> Disk<'a> {
             call: call.as_raw_fd(),
             info: info.as_raw_fd(),
         };
-        let uid = transport::register(driver, &machine.vm, block.avail_features(), &bytes, events)?;
+        let dma = machine.dma(index);
+        let uid = transport::register(
+            driver,
+            &machine.vm,
+            block.avail_features(),
+            &bytes,
+            events,
+            dma.buffer(),
+        )?;
         Ok(Self {
             block,
-            machine,
+            dma,
             plan,
             kick,
             call,
@@ -92,6 +103,9 @@ impl Workspace for Disk<'_> {
     fn event(&self) -> RawFd {
         self.info.as_raw_fd()
     }
+    fn buffer_len(&self) -> Option<usize> {
+        self.dma.buffer().map(|buffer| buffer.len)
+    }
     fn drain(&self) -> io::Result<()> {
         self.info.read().map(|_| ())
     }
@@ -104,7 +118,7 @@ impl Workspace for Disk<'_> {
     }
     fn activate(&mut self, ready: &Ready) -> io::Result<()> {
         let mut regions = Vec::new();
-        for (ram, layout) in self.machine.ram.iter().zip(&self.plan.regions) {
+        let mut map = |ram: &Mapping, base| -> io::Result<()> {
             // build_raw borrows the driver's mapping. Disk::drop joins the only
             // consumer before Machine can unmap it. Never expose this memory.
             let mapping = unsafe {
@@ -117,9 +131,18 @@ impl Workspace for Disk<'_> {
             }
             .map_err(|e| Error::other(format!("guest mapping: {e:?}")))?;
             regions.push(
-                GuestRegionMmap::new(mapping, GuestAddress(layout.base as u64))
+                GuestRegionMmap::new(mapping, GuestAddress(base))
                     .ok_or_else(|| invalid("invalid RAM region"))?,
             );
+            Ok(())
+        };
+        match self.dma {
+            Dma::Direct(ram) => {
+                for (mapping, layout) in ram.iter().zip(&self.plan.regions) {
+                    map(mapping, layout.base as u64)?;
+                }
+            }
+            Dma::Buffer(buffer) => map(buffer, 0)?,
         }
         let memory = GuestMemoryMmap::from_regions(regions)
             .map_err(|e| Error::other(format!("guest memory: {e:?}")))?;
@@ -155,7 +178,7 @@ impl Drop for Disk<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{driver::tests::Recorder, fixture};
+    use super::super::{Mode, driver::tests::Recorder, fixture};
     use super::*;
     use crate::api::{DiskFormat, SyncMode};
     use std::fs::File;
@@ -170,20 +193,24 @@ mod tests {
     const FLUSH: u32 = 4;
 
     // Publish the entire batch before activation so the test can inspect RAM after the worker joins.
-    fn request(file: &File, op: u32, read_only: bool) {
-        let driver = Recorder::default();
+    fn request(file: &File, op: u32, read_only: bool, mode: Mode) {
+        let driver = Recorder::new(mode);
         let image = fixture();
-        let plan = Plan::new(2, 2, &image).unwrap();
-        let machine = Machine::prepare(&driver, &plan, &image).unwrap();
+        let plan = Plan::for_ram(2, 2, image.len(), mode).unwrap();
+        let mut machine = Machine::prepare(&driver, &plan, &image).unwrap();
+        machine.allocate_buffers(&driver, 1).unwrap();
         let path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
         let mut device = BlockDevice::new("data", &path, DiskFormat::Raw).unwrap();
         device.set_sync_mode(SyncMode::Full);
         device.set_read_only(read_only);
         device.set_parallel_reads(op == READ);
         device.set_read_pool_size(2);
-        let mut disk = Disk::attach(device, &machine, &plan, &driver).unwrap();
+        let mut disk = Disk::attach(device, &machine, &plan, &driver, 0).unwrap();
         assert_eq!(disk.block.is_read_only(), read_only);
-        let base = plan.regions[0].base as u64;
+        let (ram, base) = match machine.dma(0) {
+            Dma::Direct(regions) => (&regions[0], plan.regions[0].base as u64),
+            Dma::Buffer(buffer) => (buffer, 0),
+        };
         let queue = Ready {
             reset: 0,
             features: (1 << 32) | (1 << 9) | (u64::from(read_only) << 5),
@@ -192,7 +219,6 @@ mod tests {
             avail: base + 8192,
             used: base + 12288,
         };
-        let ram = &machine.ram[0];
         {
             // The worker has no access to this writable mapping until activation.
             let mem = unsafe { slice::from_raw_parts_mut(ram.addr, ram.len) };
@@ -333,11 +359,14 @@ mod tests {
         assert!(fd >= 0);
         let file = unsafe { File::from_raw_fd(fd) };
         file.set_len(4096).unwrap();
-        request(&file, WRITE, false);
-        request(&file, WRITE, true);
-        let mut bytes = [0; 512];
-        file.read_exact_at(&mut bytes, 0).unwrap();
-        assert_eq!(bytes, [0x5a; 512]);
-        request(&file, READ, true);
+        for mode in [Mode::Direct, Mode::Confidential] {
+            file.write_all_at(&[0; 512], 0).unwrap();
+            request(&file, WRITE, false, mode);
+            request(&file, WRITE, true, mode);
+            let mut bytes = [0; 512];
+            file.read_exact_at(&mut bytes, 0).unwrap();
+            assert_eq!(bytes, [0x5a; 512]);
+            request(&file, READ, true, mode);
+        }
     }
 }

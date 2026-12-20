@@ -733,6 +733,14 @@ typedef void (*krun_payload_append_cmdline_fn)(KrunPayload handle, KrunStr extra
  */
 KrunPayload krun_payload_load_eif(KrunPath path, KrunError* err_out);
 typedef KrunPayload (*krun_payload_load_eif_fn)(KrunPath path, KrunError* err_out);
+
+/**
+ * Load a v4 PCIe virtio EIF for a confidential Nitro Sandbox.
+ * The guest kernel must support device memory buffers for virtio I/O.
+ * The parent can observe device traffic. This never falls back to direct mode.
+ */
+KrunPayload krun_payload_load_confidential_eif(KrunPath path, KrunError* err_out);
+typedef KrunPayload (*krun_payload_load_confidential_eif_fn)(KrunPath path, KrunError* err_out);
 #endif
 
 #if defined(KRUN_CFG_FEATURE_AWS_NITRO)

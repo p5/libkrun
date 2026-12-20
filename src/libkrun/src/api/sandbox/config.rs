@@ -5,15 +5,16 @@ use std::io::{self, Read};
 use std::path::Path;
 
 pub(crate) use super::events::Timeouts;
-use super::{LOW_RAM_MAX_SIZE, Plan, validate_image};
+use super::{LOW_RAM_MAX_SIZE, Mode, Plan, validate_image};
 use crate::api::{BlockDevice, error::PayloadError};
 
 pub(crate) struct SandboxImage {
     bytes: Vec<u8>,
+    mode: Mode,
 }
 
 impl SandboxImage {
-    pub(crate) fn load(path: &Path) -> Result<Self, PayloadError> {
+    pub(crate) fn load(path: &Path, mode: Mode) -> Result<Self, PayloadError> {
         let file_error = |error| PayloadError::file_io(path, error);
         let file = File::open(path).map_err(file_error)?;
         let metadata = file.metadata().map_err(file_error)?;
@@ -35,12 +36,12 @@ impl SandboxImage {
         }
         validate_image(&bytes)
             .map_err(|e| PayloadError::unsupported("Nitro Sandbox", e.to_string()))?;
-        Ok(Self { bytes })
+        Ok(Self { bytes, mode })
     }
 
     pub(crate) fn build(self, cpus: u8, ram: u32, devices: SandboxDevices) -> io::Result<Sandbox> {
         Ok(Sandbox {
-            plan: Plan::for_ram(cpus, ram, self.bytes.len())?,
+            plan: Plan::for_ram(cpus, ram, self.bytes.len(), self.mode)?,
             image: self.bytes,
             devices,
         })
@@ -98,6 +99,27 @@ mod tests {
             .ram_mib(2)
             .unwrap();
         assert!(builder.build().is_ok());
+    }
+
+    #[test]
+    fn eif_loader_selects_mode_even_without_devices() {
+        use crate::api::payload::PayloadKind;
+
+        let (mut image, path) = file();
+        image.write_all(&fixture()).unwrap();
+        for (payload, expected) in [
+            (Payload::load_eif(&path).unwrap(), Mode::Direct),
+            (
+                Payload::load_confidential_eif(&path).unwrap(),
+                Mode::Confidential,
+            ),
+        ] {
+            let PayloadKind::NitroSandbox(image) = payload.kind else {
+                unreachable!()
+            };
+            let sandbox = image.build(1, 2, SandboxDevices::default()).unwrap();
+            assert_eq!(sandbox.plan.mode, expected);
+        }
     }
 
     #[test]

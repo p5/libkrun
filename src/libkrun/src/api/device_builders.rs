@@ -438,7 +438,7 @@ pub trait DeviceManager<'vmm>: sealed::Sealed + Send + 'vmm {
         Self: Sized;
 }
 
-/// Virtio devices served by the parent of a direct-mode Nitro Sandbox.
+/// Virtio devices served by the parent of a Nitro Sandbox.
 /// Add block devices in registration order. Unsupported device types
 /// are rejected when building the VM.
 #[cfg(all(
