@@ -496,3 +496,41 @@ impl std::fmt::Debug for dyn VirtioDevice {
         write!(f, "VirtioDevice type {}", self.device_type())
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "blk"))]
+mod single_queue {
+    use super::{InterruptHandler, InterruptTransport, InterruptType};
+    use crate::Error;
+    use std::sync::Arc;
+    use utils::eventfd::EventFd;
+
+    struct QueueInterrupt(Arc<EventFd>);
+
+    impl InterruptHandler for QueueInterrupt {
+        fn try_signal(&self, interrupt: InterruptType) -> Result<(), Error> {
+            match interrupt {
+                InterruptType::UsedQueue => {
+                    self.0.write(1).map_err(Error::FailedSignalingUsedQueue)
+                }
+                InterruptType::ConfigChange => Err(Error::SpuriousEvent),
+            }
+        }
+    }
+
+    impl InterruptTransport {
+        /// For a fixed configuration with exactly one completion vector.
+        pub fn single_queue(call: Arc<EventFd>) -> Self {
+            Self::from_handler(Arc::new(QueueInterrupt(call)))
+        }
+    }
+
+    #[test]
+    fn only_completions_ring_the_doorbell() {
+        let event = Arc::new(EventFd::new(libc::EFD_NONBLOCK).unwrap());
+        let interrupt = InterruptTransport::single_queue(event.clone());
+        assert!(interrupt.try_signal_config_change().is_err());
+        assert!(event.read().is_err());
+        interrupt.try_signal_used_queue().unwrap();
+        assert_eq!(event.read().unwrap(), 1);
+    }
+}
