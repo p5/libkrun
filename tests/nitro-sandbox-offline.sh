@@ -4,8 +4,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 case "$(uname -sm)" in
-    'Linux x86_64') ;;
-    *) echo "Nitro Sandbox tests require Linux x86_64" >&2; exit 1 ;;
+    'Linux x86_64'|'Linux aarch64') ;;
+    *) echo "Nitro Sandbox tests require Linux x86_64 or aarch64" >&2; exit 1 ;;
 esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
