@@ -111,6 +111,20 @@ The payload owns a copy of the EIF. The builder checks RAM fit, device types
 and incompatible options. Omit `.devices(...)` for a diskless boot. Call
 `devices.add(...)` for each disk. Each disk has its own single queue.
 
+## Explicit CPU selection
+
+Use `builder.nitro_cpu_ids(&[2, 18])` or
+`krun_vmm_builder_nitro_cpu_ids(builder, ids, count)` to select one parent
+CPU per vCPU in order. An empty list restores automatic selection on node
+zero. CPU ID zero is reserved for automatic selection by the driver.
+For dedicated CPUs, select complete cores from the pool, including all SMT
+siblings. With overcommit the IDs select NUMA placement only. Memory stays
+on node zero.
+
+To check dedicated placement, keep one guest running and request the same
+core for a second guest. Verify that the second launch fails and that
+selecting a different free core succeeds.
+
 ## CPU overcommit
 
 By default the sandbox takes dedicated cores from the parent CPU pool.

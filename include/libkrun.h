@@ -844,6 +844,14 @@ typedef KrunResult (*krun_vmm_builder_vcpus_fn)(KrunVmmBuilder handle, uint8_t c
 
 #if (defined(KRUN_CFG_FEATURE_AWS_NITRO_SANDBOX) && (defined(__linux__) && !defined(__ANDROID__)) && ((defined(__x86_64__) || defined(_M_X64)) || (defined(__aarch64__) || defined(_M_ARM64))))
 /**
+ * Select one nonzero parent CPU ID per Nitro Sandbox vCPU, in order.
+ * An empty slice restores automatic placement. With overcommit, IDs
+ * select NUMA placement only.
+ */
+void krun_vmm_builder_nitro_cpu_ids(KrunVmmBuilder handle, const uint32_t* ids, size_t ids_len);
+typedef void (*krun_vmm_builder_nitro_cpu_ids_fn)(KrunVmmBuilder handle, const uint32_t* ids, size_t ids_len);
+
+/**
  * Share the parent CPUs for a Nitro Sandbox. Dedicated CPUs are the default.
  * The EIF's CPU overcommit flag must match this setting.
  */

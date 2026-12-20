@@ -60,7 +60,8 @@ const _: () = {
 };
 
 pub(super) enum Command<'a> {
-    AddVcpu(&'a mut i32),
+    AddAnyVcpu(&'a mut i32),
+    AddVcpu(&'a mut u32),
     SetInfoPage(&'a mut InfoPage),
     GetImageLoad(&'a mut ImageLoad),
     SetMemory(&'a mut MemoryRegion),
@@ -89,7 +90,8 @@ fn request<T>(direction: u32, number: u32, arg: &mut T) -> Request<'_> {
 impl Command<'_> {
     fn request(&mut self) -> Request<'_> {
         match self {
-            Self::AddVcpu(cpu) => request(WRITE, 0x2d, *cpu),
+            Self::AddAnyVcpu(node) => request(WRITE, 0x2d, *node),
+            Self::AddVcpu(cpu) => request(RW, 0x21, *cpu),
             Self::SetInfoPage(page) => request(WRITE, 0x25, *page),
             Self::GetImageLoad(load) => request(RW, 0x22, *load),
             Self::SetMemory(region) => request(WRITE, 0x23, *region),
@@ -298,8 +300,12 @@ impl Machine {
             Mode::Direct => flags | DIRECT,
             Mode::Confidential => flags,
         })?;
-        for _ in 0..plan.cpus {
-            driver.configure(&vm, Command::AddVcpu(&mut 0))?;
+        for mut id in plan.cpu_ids.iter().copied() {
+            if id == 0 {
+                driver.configure(&vm, Command::AddAnyVcpu(&mut 0))?;
+            } else {
+                driver.configure(&vm, Command::AddVcpu(&mut id))?;
+            }
         }
         let info = driver.allocate(ALIGN, false)?;
         let mut machine = Self {
@@ -413,6 +419,7 @@ pub(super) mod tests {
         mappings: RefCell<Vec<File>>,
         pub(crate) registered: RefCell<Vec<(u64, u64)>>,
         stop_at_start: bool,
+        cpu_ids: RefCell<Vec<u32>>,
         offset: Option<u64>,
         confidential: bool,
         cpu_overcommit: bool,
@@ -432,6 +439,17 @@ pub(super) mod tests {
             let error = vmm.into_sandbox().run_with_driver(self).unwrap_err();
             assert_eq!(error.raw_os_error(), Some(libc::ECANCELED));
             self.assert_released();
+        }
+
+        #[cfg(feature = "aws-nitro-sandbox")]
+        pub(crate) fn assert_vcpus(&self, expected: &[u32]) {
+            assert_eq!(*self.cpu_ids.borrow(), expected);
+            let request = if expected.is_empty() {
+                0x4004ae2d
+            } else {
+                0xc004ae21
+            };
+            assert_eq!(self.calls.borrow()[2..4], [request; 2]);
         }
 
         fn assert_released(&self) {
@@ -504,7 +522,8 @@ pub(super) mod tests {
         fn configure(&self, _: &OwnedFd, mut command: Command<'_>) -> io::Result<()> {
             self.call(command.request().code)?;
             match command {
-                Command::AddVcpu(hint) => assert_eq!(*hint, 0),
+                Command::AddAnyVcpu(node) => assert_eq!(*node, 0),
+                Command::AddVcpu(id) => self.cpu_ids.borrow_mut().push(*id),
                 Command::SetInfoPage(page) => assert_eq!(page.size, ALIGN as u64),
                 Command::GetImageLoad(load) => {
                     assert_eq!(load.flags, 1);

@@ -61,7 +61,7 @@ pub struct VmmBuilder<'vmm> {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    nitro_cpu_overcommit: bool,
+    nitro_cpu: super::sandbox::config::CpuConfig,
     #[cfg(all(
         feature = "aws-nitro-sandbox",
         target_os = "linux",
@@ -101,6 +101,20 @@ impl<'vmm> VmmBuilder<'vmm> {
         Ok(self)
     }
 
+    /// Select one nonzero parent CPU ID per Nitro Sandbox vCPU, in order.
+    /// An empty slice restores automatic placement. With overcommit, IDs
+    /// select NUMA placement only.
+    #[cfg(all(
+        feature = "aws-nitro-sandbox",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[cfg_attr(feature = "ffi", ffier(returns_self))]
+    pub fn nitro_cpu_ids(&mut self, ids: &[u32]) -> &mut Self {
+        self.nitro_cpu.ids = ids.to_vec();
+        self
+    }
+
     /// Share the parent CPUs for a Nitro Sandbox. Dedicated CPUs are the default.
     /// The EIF's CPU overcommit flag must match this setting.
     #[cfg(all(
@@ -110,7 +124,7 @@ impl<'vmm> VmmBuilder<'vmm> {
     ))]
     #[cfg_attr(feature = "ffi", ffier(returns_self))]
     pub fn nitro_cpu_overcommit(&mut self, enabled: bool) -> &mut Self {
-        self.nitro_cpu_overcommit = enabled;
+        self.nitro_cpu.overcommit = enabled;
         self
     }
 
@@ -744,12 +758,7 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
                     ));
                 }
             }
-            let mut sandbox = image.build(
-                vcpus_count,
-                ram_mib,
-                devices,
-                builder_cfg.nitro_cpu_overcommit,
-            )?;
+            let mut sandbox = image.build(vcpus_count, ram_mib, devices, builder_cfg.nitro_cpu)?;
             if let Some(output) = builder_cfg.nitro_debug_console {
                 sandbox.set_debug_console(output)?;
             }
@@ -762,11 +771,18 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
                 "debug console requires a Nitro Sandbox EIF",
             ));
         }
-        if builder_cfg.nitro_cpu_overcommit {
+        if builder_cfg.nitro_cpu.overcommit {
             return Err(ConfigurationError::conflicting(
                 "nitro_cpu_overcommit",
                 "payload",
                 "CPU overcommit requires a Nitro Sandbox EIF",
+            ));
+        }
+        if !builder_cfg.nitro_cpu.ids.is_empty() {
+            return Err(ConfigurationError::conflicting(
+                "nitro_cpu_ids",
+                "payload",
+                "CPU selection requires a Nitro Sandbox EIF",
             ));
         }
         if devices.is_some() {

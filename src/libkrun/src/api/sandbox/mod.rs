@@ -47,7 +47,7 @@ pub(crate) enum Mode {
 
 struct Plan {
     mode: Mode,
-    cpus: u8,
+    cpu_ids: Vec<u32>,
     regions: Vec<Region>,
 }
 
@@ -116,7 +116,7 @@ impl Plan {
         }
         Ok(Self {
             mode,
-            cpus,
+            cpu_ids: vec![0; usize::from(cpus)],
             regions,
         })
     }
@@ -149,7 +149,7 @@ mod tests {
         let (base, low_mib, high) = (0x4000_0000, 1024, 0x4_0000_0000);
         for size in [2, low_mib - 2, low_mib, low_mib + 2, 4096] {
             let plan = Plan::new(1, size, &fixture()).unwrap();
-            assert_eq!(plan.cpus, 1);
+            assert_eq!(plan.cpu_ids, [0]);
             let mut expected = vec![Region {
                 base,
                 len: size.min(low_mib) as usize * MIB,
