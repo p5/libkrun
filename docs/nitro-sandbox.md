@@ -111,6 +111,18 @@ The payload owns a copy of the EIF. The builder checks RAM fit, device types
 and incompatible options. Omit `.devices(...)` for a diskless boot. Call
 `devices.add(...)` for each disk. Each disk has its own single queue.
 
+## CPU accounting
+
+Set `builder.nitro_cpu_accounting(true)` or
+`krun_vmm_builder_nitro_cpu_accounting(builder, true)` and include bit 12
+(`0x1000`) in the EIF flags. This works independently of CPU overcommit.
+The builder requires matching flags. The driver must support
+`NE_ACCOUNT_VCPU`. Each vCPU registers a host thread named `krun_vcpu N`
+after launch. Read its `guest_time` in field 43 of
+`/proc/<pid>/task/<tid>/stat`. Accounting does not impose a CPU quota.
+To verify attribution, run a CPU-bound task on each guest vCPU and check
+that each thread accumulates guest time with and without overcommit.
+
 ## Explicit CPU selection
 
 Use `builder.nitro_cpu_ids(&[2, 18])` or

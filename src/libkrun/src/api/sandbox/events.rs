@@ -50,6 +50,15 @@ fn update(
     Ok(Transition::Continue)
 }
 
+pub(super) fn run(
+    machine: &Machine,
+    plan: &Plan,
+    devices: Vec<impl Workspace>,
+    timeouts: Timeouts,
+) -> io::Result<()> {
+    machine.with_accounting(|| poll(machine, plan, devices, timeouts))
+}
+
 pub(crate) struct Timeouts {
     pub(crate) activation: Option<Duration>,
     pub(crate) poweroff: Duration,
@@ -64,7 +73,7 @@ impl Default for Timeouts {
     }
 }
 
-pub(super) fn run(
+fn poll(
     machine: &Machine,
     plan: &Plan,
     devices: Vec<impl Workspace>,

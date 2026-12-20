@@ -844,6 +844,13 @@ typedef KrunResult (*krun_vmm_builder_vcpus_fn)(KrunVmmBuilder handle, uint8_t c
 
 #if (defined(KRUN_CFG_FEATURE_AWS_NITRO_SANDBOX) && (defined(__linux__) && !defined(__ANDROID__)) && ((defined(__x86_64__) || defined(_M_X64)) || (defined(__aarch64__) || defined(_M_ARM64))))
 /**
+ * Attribute Nitro Sandbox guest CPU time to one host thread per vCPU.
+ * The EIF's CPU accounting flag must match this setting.
+ */
+void krun_vmm_builder_nitro_cpu_accounting(KrunVmmBuilder handle, bool enabled);
+typedef void (*krun_vmm_builder_nitro_cpu_accounting_fn)(KrunVmmBuilder handle, bool enabled);
+
+/**
  * Select one nonzero parent CPU ID per Nitro Sandbox vCPU, in order.
  * An empty slice restores automatic placement. With overcommit, IDs
  * select NUMA placement only.

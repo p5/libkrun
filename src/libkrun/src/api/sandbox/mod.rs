@@ -27,6 +27,8 @@ const HIGH_RAM_BASE: usize = 0x4_0000_0000;
 const EIF_ARCH_FLAG: u16 = cfg!(target_arch = "aarch64") as u16;
 const PCIE_VIRTIO: u16 = (1 << 6) | (1 << 9);
 const CPU_OVERCOMMIT: u16 = 1 << 11;
+const CPU_ACCOUNTING: u16 = 1 << 12;
+const CPU_FLAGS: u16 = CPU_OVERCOMMIT | CPU_ACCOUNTING;
 const HEADER: usize = 548;
 
 fn invalid(reason: &'static str) -> Error {
@@ -58,7 +60,7 @@ fn image_flags(image: &[u8]) -> u16 {
 fn validate_image(image: &[u8]) -> io::Result<()> {
     if image.len() < HEADER
         || &image[..6] != b".eif\0\x04"
-        || image_flags(image) & !CPU_OVERCOMMIT != EIF_ARCH_FLAG | PCIE_VIRTIO
+        || image_flags(image) & !CPU_FLAGS != EIF_ARCH_FLAG | PCIE_VIRTIO
     {
         return Err(invalid(
             "expected a v4 PCIe virtio EIF for the host architecture",

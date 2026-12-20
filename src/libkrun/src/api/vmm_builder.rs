@@ -101,6 +101,19 @@ impl<'vmm> VmmBuilder<'vmm> {
         Ok(self)
     }
 
+    /// Attribute Nitro Sandbox guest CPU time to one host thread per vCPU.
+    /// The EIF's CPU accounting flag must match this setting.
+    #[cfg(all(
+        feature = "aws-nitro-sandbox",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[cfg_attr(feature = "ffi", ffier(returns_self))]
+    pub fn nitro_cpu_accounting(&mut self, enabled: bool) -> &mut Self {
+        self.nitro_cpu.accounting = enabled;
+        self
+    }
+
     /// Select one nonzero parent CPU ID per Nitro Sandbox vCPU, in order.
     /// An empty slice restores automatic placement. With overcommit, IDs
     /// select NUMA placement only.
@@ -769,6 +782,13 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
                 "nitro_debug_console",
                 "payload",
                 "debug console requires a Nitro Sandbox EIF",
+            ));
+        }
+        if builder_cfg.nitro_cpu.accounting {
+            return Err(ConfigurationError::conflicting(
+                "nitro_cpu_accounting",
+                "payload",
+                "CPU accounting requires a Nitro Sandbox EIF",
             ));
         }
         if builder_cfg.nitro_cpu.overcommit {

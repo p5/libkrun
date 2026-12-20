@@ -13,6 +13,7 @@ use crate::api::{BlockDevice, ConfigurationError, error::PayloadError};
 pub(crate) struct CpuConfig {
     pub(crate) ids: Vec<u32>,
     pub(crate) overcommit: bool,
+    pub(crate) accounting: bool,
 }
 
 pub(crate) struct SandboxImage {
@@ -53,7 +54,15 @@ impl SandboxImage {
         devices: SandboxDevices,
         cpu: CpuConfig,
     ) -> Result<Sandbox, ConfigurationError> {
-        let image_overcommit = image_flags(&self.bytes) & CPU_OVERCOMMIT != 0;
+        let flags = image_flags(&self.bytes);
+        if (flags & super::CPU_ACCOUNTING != 0) != cpu.accounting {
+            return Err(ConfigurationError::conflicting(
+                "nitro_cpu_accounting",
+                "payload",
+                "CPU accounting must match the EIF flags",
+            ));
+        }
+        let image_overcommit = flags & CPU_OVERCOMMIT != 0;
         if image_overcommit != cpu.overcommit {
             return Err(ConfigurationError::conflicting(
                 "nitro_cpu_overcommit",
@@ -140,9 +149,8 @@ mod tests {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::path::PathBuf;
 
-    use super::super::MIB;
     use super::super::driver::tests::Recorder;
-    use super::super::fixture;
+    use super::super::{CPU_ACCOUNTING, CPU_FLAGS, MIB, fixture};
     use super::*;
     use crate::api::{
         ConfigurationError, DeviceManager, DiskFormat, MmioDeviceManager,
@@ -255,6 +263,34 @@ mod tests {
             build(Payload::load_firmware(&path, "").unwrap(), &[2, 18]),
             Err(ConfigurationError::Conflicting(_))
         ));
+    }
+
+    #[test]
+    fn accounting_is_independent_of_overcommit_and_requires_a_matching_eif() {
+        for flags in [0, CPU_OVERCOMMIT, CPU_ACCOUNTING, CPU_FLAGS] {
+            let (mut image, path) = file();
+            let mut bytes = fixture();
+            let combined = image_flags(&bytes) | flags;
+            bytes[6..8].copy_from_slice(&combined.to_be_bytes());
+            image.write_all(&bytes).unwrap();
+            for load in [Payload::load_eif, Payload::load_confidential_eif] {
+                for enabled in [false, true] {
+                    let mut builder = VmmBuilder::new();
+                    builder
+                        .payload(load(&path).unwrap())
+                        .vcpus(1)
+                        .unwrap()
+                        .ram_mib(2)
+                        .unwrap()
+                        .nitro_cpu_overcommit(flags & CPU_OVERCOMMIT != 0)
+                        .nitro_cpu_accounting(enabled);
+                    assert_eq!(
+                        builder.build().is_ok(),
+                        enabled == (flags & CPU_ACCOUNTING != 0)
+                    );
+                }
+            }
+        }
     }
 
     #[test]
