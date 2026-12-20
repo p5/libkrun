@@ -2118,6 +2118,29 @@
           }
         },
         {
+          "name": "add_vsock_with_dmb",
+          "doc": [
+            " Add a vsock device with a custom device memory buffer in confidential mode."
+          ],
+          "receiver": "mut",
+          "params": [
+            {
+              "name": "vsock",
+              "param_kind": "regular",
+              "type": "VsockDevice"
+            },
+            {
+              "name": "size_mib",
+              "param_kind": "regular",
+              "type": "u32"
+            }
+          ],
+          "ret": {
+            "return_kind": "void"
+          },
+          "ffi_name": "krun_nitro_sandbox_device_manager_add_vsock_with_dmb"
+        },
+        {
           "name": "set_activation_timeout_ms",
           "doc": [
             " Maximum wait for all devices to negotiate after launch (default 60 s).",

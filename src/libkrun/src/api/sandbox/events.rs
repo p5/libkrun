@@ -14,6 +14,12 @@ use super::{
 
 pub(super) trait Workspace {
     fn event(&self) -> RawFd;
+    fn backend_event(&self) -> RawFd {
+        -1
+    }
+    fn process_backend(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     fn buffer_len(&self) -> Option<usize> {
         None
     }
@@ -72,7 +78,11 @@ pub(super) fn run(
 ) -> io::Result<()> {
     let mut devices: Vec<_> = devices.into_iter().map(|device| (device, None)).collect();
     let mut fds: Vec<_> = std::iter::once(machine.vm.as_raw_fd())
-        .chain(devices.iter().map(|(device, _)| device.event()))
+        .chain(
+            devices
+                .iter()
+                .flat_map(|(device, _)| [device.event(), device.backend_event()]),
+        )
         .map(|fd| libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -130,7 +140,12 @@ pub(super) fn run(
         }
         for i in (0..devices.len()).rev() {
             let (device, active) = &mut devices[i];
-            if fds[i + 1].revents != 0 {
+            let info = 1 + 2 * i;
+            let backend = info + 1;
+            if fds[backend].revents != 0 {
+                device.process_backend()?;
+            }
+            if fds[info].revents != 0 {
                 device.drain()?;
             } else if active.is_some() {
                 continue;
@@ -138,7 +153,9 @@ pub(super) fn run(
             if update(device, active, plan, page)? == Transition::Reset {
                 // Linux resets devices individually at poweroff. Other devices may still need to flush.
                 devices.swap_remove(i);
-                fds.swap_remove(i + 1);
+                // Remove the pair in reverse order to match the device swap.
+                fds.swap_remove(backend);
+                fds.swap_remove(info);
                 poweroff.get_or_insert_with(|| Instant::now() + timeouts.poweroff);
             }
         }

@@ -123,6 +123,28 @@ Confidential guests need a DMB-aware driver. Each interface uses its own
 to override it with the same limits as a disk. Traffic is visible to the
 parent in both modes.
 
+## Host communication
+
+Use the existing `VsockDevice` to map a guest vsock port to a parent Unix
+socket. No network interface is required. For example, given a listening
+Unix socket at `/run/service.sock` on the parent, configure the manager
+before passing it to the builder.
+
+```rust
+let mut vsock = krun::VsockDevice::new(3, krun::TsiFlags::empty())?;
+vsock.add_unix_port(8000, Path::new("/run/service.sock"), false);
+devices.add(vsock);
+```
+
+The guest connects to host CID 2, port 8000 using virtio-vsock. The
+configured guest CID (3 above) is independent of the Nitro launch CID.
+The guest kernel must support virtio-vsock over PCI. As with networking,
+the parent can see the data. In confidential mode the default buffer is
+16 MiB. Use `devices.add_vsock_with_dmb(vsock, size_mib)` to override it.
+The EIF command line is fixed at build time. If using libkrun's optional
+TSI extensions, include the required guest support and command-line
+options in the image.
+
 ## Storage and lifecycle
 
 Boot from an EIF and select the format of each attached disk with
@@ -215,6 +237,8 @@ On failure, inspect the error and release it with `krun_error_destroy`.
    In both modes exchange frames in both directions over a TAP interface or
    a Unix socket. Check that the guest reports the expected DMB size for
    each confidential interface and that the parent recovers the memory.
+   For vsock, send a fresh challenge from the guest to a mapped Unix
+   socket and verify the reply inside the guest without a network interface.
    In direct mode check that the guest has no NSM. Treat an exit code alone as inconclusive.
 
 ## Firecracker reference

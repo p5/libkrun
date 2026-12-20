@@ -818,6 +818,10 @@ typedef void (*krun_nitro_sandbox_device_manager_add_block_with_dmb_fn)(KrunNitr
 void krun_nitro_sandbox_device_manager_add_net_with_dmb(KrunNitroSandboxDeviceManager handle, KrunNetDevice net /* consumed, also on failure */, uint32_t size_mib);
 typedef void (*krun_nitro_sandbox_device_manager_add_net_with_dmb_fn)(KrunNitroSandboxDeviceManager handle, KrunNetDevice net /* consumed, also on failure */, uint32_t size_mib);
 
+/** Add a vsock device with a custom device memory buffer in confidential mode. */
+void krun_nitro_sandbox_device_manager_add_vsock_with_dmb(KrunNitroSandboxDeviceManager handle, KrunVsockDevice vsock /* consumed, also on failure */, uint32_t size_mib);
+typedef void (*krun_nitro_sandbox_device_manager_add_vsock_with_dmb_fn)(KrunNitroSandboxDeviceManager handle, KrunVsockDevice vsock /* consumed, also on failure */, uint32_t size_mib);
+
 /**
  * Maximum wait for all devices to negotiate after launch (default 60 s).
  * Zero disables the deadline.

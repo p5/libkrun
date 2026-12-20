@@ -5,6 +5,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::sync::{Arc, Mutex};
 
 use devices::virtio::{DeviceQueue, InterruptTransport, Queue, VirtioDevice};
+use polly::event_manager::EventManager;
 use utils::eventfd::{EFD_NONBLOCK, EventFd};
 use vm_memory::{GuestAddress, GuestMemoryMmap, GuestRegionMmap, mmap::MmapRegion};
 
@@ -35,17 +36,7 @@ impl Sandbox {
             .into_iter()
             .enumerate()
             .map(|(index, entry)| {
-                Attached::attach(
-                    match entry.device {
-                        Backend::Block(block) => Arc::new(Mutex::new(block.into_block()?)),
-                        #[cfg(feature = "net")]
-                        Backend::Net(net) => net.inner,
-                    },
-                    &machine,
-                    &self.plan,
-                    driver,
-                    index,
-                )
+                Attached::from_config(entry.device, &machine, &self.plan, driver, index)
             })
             .collect::<io::Result<Vec<_>>>()?;
         machine.start(driver)?;
@@ -59,6 +50,7 @@ impl Sandbox {
 
 struct Attached<'a> {
     backend: Arc<Mutex<dyn VirtioDevice>>,
+    manager: Option<EventManager>,
     sizes: Vec<u16>,
     features: u64,
     dma: Dma<'a>,
@@ -70,6 +62,38 @@ struct Attached<'a> {
 }
 
 impl<'a> Attached<'a> {
+    fn from_config(
+        config: Backend,
+        machine: &'a Machine,
+        plan: &'a Plan,
+        driver: &impl Driver,
+        index: usize,
+    ) -> io::Result<Self> {
+        let mut manager = None;
+        let backend: Arc<Mutex<dyn VirtioDevice>> = match config {
+            Backend::Block(block) => Arc::new(Mutex::new(block.into_block()?)),
+            #[cfg(feature = "net")]
+            Backend::Net(net) => net.inner,
+            Backend::Vsock(config) => {
+                let vsock = Arc::new(Mutex::new(
+                    config
+                        .into_vsock()
+                        .map_err(|e| Error::other(e.to_string()))?,
+                ));
+                let mut events = EventManager::new()
+                    .map_err(|e| Error::other(format!("vsock event manager: {e:?}")))?;
+                events
+                    .add_subscriber(vsock.clone())
+                    .map_err(|e| Error::other(format!("vsock registration: {e:?}")))?;
+                manager = Some(events);
+                vsock
+            }
+        };
+        let mut device = Self::attach(backend, machine, plan, driver, index)?;
+        device.manager = manager;
+        Ok(device)
+    }
+
     fn attach(
         backend: Arc<Mutex<dyn VirtioDevice>>,
         machine: &'a Machine,
@@ -113,6 +137,7 @@ impl<'a> Attached<'a> {
         drop(device);
         Ok(Self {
             backend,
+            manager: None,
             sizes,
             features,
             dma,
@@ -128,6 +153,17 @@ impl<'a> Attached<'a> {
 impl Workspace for Attached<'_> {
     fn event(&self) -> RawFd {
         self.info.as_raw_fd()
+    }
+    fn backend_event(&self) -> RawFd {
+        self.manager.as_ref().map_or(-1, AsRawFd::as_raw_fd)
+    }
+    fn process_backend(&mut self) -> io::Result<()> {
+        if let Some(manager) = &mut self.manager {
+            manager
+                .run_with_timeout(0)
+                .map_err(|e| Error::other(format!("vsock dispatch: {e:?}")))?;
+        }
+        Ok(())
     }
     fn buffer_len(&self) -> Option<usize> {
         self.dma.buffer().map(|buffer| buffer.len)
@@ -371,6 +407,124 @@ mod tests {
             drop(device);
             let mem = unsafe { slice::from_raw_parts(ram.addr, ram.len) };
             assert_eq!(&mem[4096 + 1036..4096 + 1100], &[0xaa; 64]);
+        }
+    }
+
+    #[test]
+    fn vsock_exchanges_data_with_a_mapped_unix_socket() {
+        use crate::api::{TsiFlags, VsockDevice};
+        use std::io::{Read, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::time::Duration;
+        use std::{env, fs, process, thread};
+
+        fn wait(fd: &impl AsRawFd) {
+            let mut p = libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            assert_eq!(unsafe { libc::poll(&mut p, 1, 5000) }, 1);
+        }
+        for mode in [Mode::Direct, Mode::Confidential] {
+            let driver = Recorder::new(mode);
+            let image = fixture();
+            let plan = Plan::for_ram(1, 2, image.len(), mode).unwrap();
+            let mut machine = Machine::prepare(&driver, &plan, &image).unwrap();
+            machine.allocate_buffers(&driver, [Some(2)]).unwrap();
+            let (vm, exit) = UnixStream::pair().unwrap();
+            machine.vm = vm.into();
+            let path = env::temp_dir().join(format!("krun-ne-{}-{mode:?}.sock", process::id()));
+            let listener = UnixListener::bind(&path).unwrap();
+            let mut vsock = VsockDevice::new(3, TsiFlags::empty()).unwrap();
+            vsock.add_unix_port(8000, &path, false);
+            let device =
+                Attached::from_config(Backend::Vsock(vsock), &machine, &plan, &driver, 0).unwrap();
+            let (ram, base) = match device.dma {
+                Dma::Direct(regions) => (&regions[0], plan.regions[0].base as u64),
+                Dma::Buffer(buffer) => (buffer, 0),
+            };
+            // Publish the PCI mirror and guest buffers before starting any worker.
+            let page = unsafe { slice::from_raw_parts_mut(machine.info.addr, machine.info.len) };
+            page[..4].copy_from_slice(b"NICS");
+            page[8] = 1;
+            page[16] = 2;
+            page[21] = 1;
+            page[24..32].copy_from_slice(&2344u64.to_le_bytes());
+            page[32] = 42;
+            let mirror = &mut page[384..];
+            mirror[18] = 3;
+            mirror[20] = 15;
+            let mut features = 1u64 << 32;
+            if mode == Mode::Confidential {
+                features |= (1 << 33) | (1 << 42);
+            }
+            mirror[2080..2088].copy_from_slice(&features.to_le_bytes());
+            let mem = unsafe { slice::from_raw_parts_mut(ram.addr, ram.len) };
+            for i in 0..3 {
+                let layout = &mut mirror[24 + i * 32..];
+                layout[0] = 8;
+                layout[4] = 1;
+                let offset = 4096 * (i + 1);
+                let addr = base + offset as u64;
+                for (field, delta) in [(8, 0), (16, 256), (24, 512)] {
+                    layout[field..field + 8].copy_from_slice(&(addr + delta).to_le_bytes());
+                }
+                if i == 2 {
+                    continue;
+                }
+                let q = &mut mem[offset..];
+                q[258] = 2;
+                q[262] = 1;
+                for j in 0..2 {
+                    let buf = 1024 + j * 256;
+                    q[j * 16..j * 16 + 8].copy_from_slice(&(addr + buf as u64).to_le_bytes());
+                    q[j * 16 + 8] = 128;
+                    if i == 0 {
+                        q[j * 16 + 12] = 2;
+                        continue;
+                    }
+                    let pkt = &mut q[buf..];
+                    pkt[0] = 3;
+                    pkt[8] = 2;
+                    pkt[16..20].copy_from_slice(&9000u32.to_le_bytes());
+                    pkt[20..24].copy_from_slice(&8000u32.to_le_bytes());
+                    pkt[28] = 1;
+                    pkt[30] = if j == 0 { 1 } else { 5 };
+                    pkt[37] = 16;
+                    if j == 1 {
+                        pkt[24] = 4;
+                        pkt[44..48].copy_from_slice(b"ping");
+                    }
+                }
+            }
+            let rx = device.calls[0].clone();
+            let tx = device.calls[1].clone();
+            let peer = thread::spawn(move || {
+                let _exit = exit;
+                wait(&listener);
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut data = [0; 4];
+                socket.read_exact(&mut data).unwrap();
+                assert_eq!(&data, b"ping");
+                wait(&tx);
+                wait(&rx);
+                rx.read().unwrap();
+                socket.write_all(b"pong").unwrap();
+                wait(&rx);
+            });
+            let result = events::run(&machine, &plan, vec![device], events::Timeouts::default());
+            fs::remove_file(path).unwrap();
+            peer.join().unwrap();
+            result.unwrap();
+            let mem = unsafe { slice::from_raw_parts(ram.addr, ram.len) };
+            let rx = &mem[4096 + 1024..];
+            assert_eq!(rx[30], 2);
+            assert_eq!(rx[256 + 30], 5);
+            assert_eq!(&rx[256 + 44..256 + 48], b"pong");
         }
     }
 

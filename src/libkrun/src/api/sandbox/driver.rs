@@ -403,6 +403,7 @@ pub(super) mod tests {
         vector: Cell<u16>,
         fail: Option<usize>,
         peer: RefCell<Option<UnixStream>>,
+        pub(crate) device_kinds: RefCell<Vec<u32>>,
         mappings: RefCell<Vec<File>>,
         pub(crate) registered: RefCell<Vec<(u64, u64)>>,
         stop_at_start: bool,
@@ -508,7 +509,11 @@ pub(super) mod tests {
                     assert!(region.size.is_multiple_of(ALIGN as u64));
                 }
                 Command::AddDevice(device) => {
-                    assert!(matches!((device.kind, device.queues), (2, 1) | (1, 2)));
+                    self.device_kinds.borrow_mut().push(device.kind);
+                    assert!(matches!(
+                        (device.kind, device.queues),
+                        (2, 1) | (1, 2) | (19, 3)
+                    ));
                     assert_eq!(device.features[4] & 1, 1);
                     if let Some(buffer) = device.check_buffer(self.confidential) {
                         self.registered.borrow_mut().push(buffer);

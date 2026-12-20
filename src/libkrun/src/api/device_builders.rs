@@ -492,6 +492,14 @@ impl<'vmm> NitroSandboxDeviceManager<'vmm> {
         });
     }
 
+    /// Add a vsock device with a custom device memory buffer in confidential mode.
+    pub fn add_vsock_with_dmb(&mut self, vsock: VsockDevice, size_mib: u32) {
+        self.devices.push(SandboxDevice {
+            device: Box::new(vsock),
+            dmb_size_mib: Some(size_mib),
+        });
+    }
+
     /// Maximum wait for all devices to negotiate after launch (default 60 s).
     /// Zero disables the deadline.
     pub fn set_activation_timeout_ms(&mut self, ms: u32) {
@@ -1872,20 +1880,13 @@ impl VsockDevice {
     }
 }
 
-impl sealed::Device for VsockDevice {}
-
-#[cfg_attr(feature = "ffi", ffier::export)]
-impl<'vmm> AttachDevice<'vmm> for VsockDevice {
-    #[cfg_attr(feature = "ffi", ffier(skip))]
-    fn attach(
-        self: Box<Self>,
-        ctx: &mut AttachContext<'_, 'vmm>,
-    ) -> Result<(), ConfigurationError> {
+impl VsockDevice {
+    pub(super) fn into_vsock(self) -> Result<devices::virtio::Vsock, ConfigurationError> {
         let host_port_map = (!self.host_port_map.is_empty()).then_some(self.host_port_map);
         let unix_ipc_port_map =
             (!self.unix_ipc_port_map.is_empty()).then_some(self.unix_ipc_port_map);
 
-        let vsock = devices::virtio::Vsock::new(
+        devices::virtio::Vsock::new(
             self.cid,
             host_port_map,
             unix_ipc_port_map,
@@ -1895,23 +1896,39 @@ impl<'vmm> AttachDevice<'vmm> for VsockDevice {
         )
         .map_err(|e| {
             ConfigurationError::Internal(format!("cannot create the vsock device: {e:?}").into())
-        })?;
+        })
+    }
+}
 
+impl sealed::Device for VsockDevice {
+    #[cfg(all(
+        feature = "aws-nitro-sandbox",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn into_sandbox_device(self: Box<Self>) -> Result<Backend, ConfigurationError> {
+        Ok(Backend::Vsock(*self))
+    }
+}
+
+#[cfg_attr(feature = "ffi", ffier::export)]
+impl<'vmm> AttachDevice<'vmm> for VsockDevice {
+    #[cfg_attr(feature = "ffi", ffier(skip))]
+    fn attach(
+        self: Box<Self>,
+        ctx: &mut AttachContext<'_, 'vmm>,
+    ) -> Result<(), ConfigurationError> {
+        let tsi_flags = self.tsi_flags;
+        let vsock = self.into_vsock()?;
         let inner = Arc::new(Mutex::new(vsock));
         ctx.subscribe_events(inner.clone())?;
 
         ctx.register(inner)?;
 
-        if self
-            .tsi_flags
-            .contains(devices::virtio::TsiFlags::HIJACK_INET)
-        {
+        if tsi_flags.contains(devices::virtio::TsiFlags::HIJACK_INET) {
             ctx.append_kernel_cmdline("tsi_hijack");
         }
-        if self
-            .tsi_flags
-            .contains(devices::virtio::TsiFlags::HIJACK_UNIX)
-        {
+        if tsi_flags.contains(devices::virtio::TsiFlags::HIJACK_UNIX) {
             ctx.append_kernel_cmdline("tsi_hijack_unix");
         }
 

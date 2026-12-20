@@ -8,7 +8,7 @@ pub(crate) use super::events::Timeouts;
 use super::{CPU_OVERCOMMIT, LOW_RAM_MAX_SIZE, Mode, Plan, image_flags, validate_image};
 #[cfg(feature = "net")]
 use crate::api::NetDevice;
-use crate::api::{BlockDevice, ConfigurationError, error::PayloadError};
+use crate::api::{BlockDevice, ConfigurationError, VsockDevice, error::PayloadError};
 
 pub(crate) struct SandboxImage {
     bytes: Vec<u8>,
@@ -95,6 +95,7 @@ pub(crate) struct SandboxDevice<T> {
 
 pub enum Backend {
     Block(BlockDevice),
+    Vsock(VsockDevice),
     #[cfg(feature = "net")]
     Net(NetDevice),
 }
@@ -274,6 +275,34 @@ mod tests {
         assert!(build(Payload::load_eif(&path).unwrap(), Some(6)).is_err());
         assert!(build(Payload::load_confidential_eif(&path).unwrap(), Some(6)).is_ok());
         assert!(build(Payload::load_confidential_eif(&path).unwrap(), Some(3)).is_err());
+    }
+
+    #[test]
+    fn vsock_can_share_a_manager_with_a_disk() {
+        use crate::api::TsiFlags;
+        let (mut image, path) = file();
+        image.write_all(&fixture()).unwrap();
+        let mut devices = NitroSandboxDeviceManager::new();
+        devices.add_vsock_with_dmb(VsockDevice::new(3, TsiFlags::empty()).unwrap(), 6);
+        devices.add(BlockDevice::new("disk", &path, DiskFormat::Raw).unwrap());
+        let mut builder = VmmBuilder::new();
+        builder
+            .devices(devices)
+            .payload(Payload::load_confidential_eif(&path).unwrap())
+            .vcpus(1)
+            .unwrap()
+            .ram_mib(256)
+            .unwrap();
+        let mut driver = Recorder::new(Mode::Confidential);
+        driver.launch(builder.build().unwrap());
+        assert_eq!(driver.device_kinds.take(), [19, 2]);
+        let sizes: Vec<_> = driver
+            .registered
+            .take()
+            .into_iter()
+            .map(|(_, size)| size)
+            .collect();
+        assert_eq!(sizes, [6 * MIB as u64, 16 * MIB as u64]);
     }
 
     #[test]
