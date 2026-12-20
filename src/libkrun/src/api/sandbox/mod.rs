@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Direct-mode Nitro Sandboxes on Linux x86_64.
 
+mod driver;
 use std::io::{self, Error, ErrorKind};
 
 const MIB: usize = 1 << 20;
