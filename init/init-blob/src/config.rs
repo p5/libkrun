@@ -320,6 +320,8 @@ pub struct Builder {
     control_socket: Option<PathBuf>,
     #[cfg(unix)]
     control_vsock_port: u32,
+    #[cfg(unix)]
+    entrypoint_timeout_ms: Option<u32>,
 }
 
 #[cfg(unix)]
@@ -329,6 +331,7 @@ impl Default for Builder {
             inner: ConfigSchema::default(),
             control_socket: None,
             control_vsock_port: DEFAULT_VSOCK_PORT,
+            entrypoint_timeout_ms: None,
         }
     }
 }
@@ -459,6 +462,19 @@ impl Builder {
     #[cfg_attr(feature = "ffi", ffier(returns_self))]
     pub fn control_socket(&mut self, path: &Path) -> &mut Self {
         self.control_socket = Some(path.to_path_buf());
+        self.entrypoint_timeout_ms = None;
+        self
+    }
+
+    /// Wait up to `timeout_ms` for the host to start the configured Linux
+    /// workload. Only that command can run. Unlike [`Self::control_socket`],
+    /// this endpoint does not grant the host permission to exec other commands.
+    /// The workload must not replace PID 1. Zero expires immediately.
+    #[cfg(unix)]
+    #[cfg_attr(feature = "ffi", ffier(returns_self))]
+    pub fn supervised_entrypoint(&mut self, path: &Path, timeout_ms: u32) -> &mut Self {
+        self.entrypoint_timeout_ms = Some(timeout_ms);
+        self.control_socket = Some(path.to_path_buf());
         self
     }
 
@@ -498,7 +514,7 @@ impl Builder {
         #[cfg(unix)]
         if control.is_some() {
             self.inner.control_server = Some(ControlServerConfig {
-                entrypoint_timeout_ms: None,
+                entrypoint_timeout_ms: self.entrypoint_timeout_ms,
                 vsock_port: self.control_vsock_port,
             });
         }
@@ -562,6 +578,23 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn supervision_is_explicit_and_does_not_serialize_the_host_path() {
+        let mut builder = Config::builder();
+        builder
+            .supervised_entrypoint(Path::new("/private/control"), 8000)
+            .control_vsock_port(4000);
+        let config = builder.build();
+        assert_eq!(
+            parse_config_json(&config)["control_server"],
+            serde_json::json!({
+                "vsock_port": 4000, "entrypoint_timeout_ms": 8000
+            })
+        );
+        assert!(!String::from_utf8_lossy(config.config_bytes()).contains("/private/control"));
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn control_server_is_configured_only_with_a_socket() {
         let mut builder = Config::builder();
         builder.args(&["/bin/sh"]);
@@ -572,6 +605,7 @@ mod tests {
         let mut builder = Config::builder();
         builder
             .args(&["/bin/sh"])
+            .supervised_entrypoint(Path::new("/private/control"), 8000)
             .control_socket(Path::new("/run/krun-init.sock"));
         let cfg = builder.build();
         assert_eq!(

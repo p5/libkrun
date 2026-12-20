@@ -212,6 +212,22 @@ impl Controller {
         Ok(self.connect()?.signal_entrypoint(signal)?)
     }
 
+    /// Start the guest-configured workload once on a supervised endpoint.
+    /// The guest receives EOF on stdin. Call [`Process::wait`] to relay its
+    /// output and signals and acknowledge its exit before guest shutdown.
+    pub fn start_entrypoint(
+        &self,
+        stdout: BorrowedFd<'_>,
+        stderr: BorrowedFd<'_>,
+    ) -> Result<Process, ControlError> {
+        let io = SessionIo::Pipes {
+            stdin: None,
+            stdout: dup(stdout)?,
+            stderr: dup(stderr)?,
+        };
+        Ok(Process::new(self.connect()?.start_entrypoint()?, io))
+    }
+
     /// Start `request` with its stdio connected to the given descriptors,
     /// which are duplicated. Pass no `stdin` to give the process an empty one.
     /// C callers pass `-1` for no `stdin` descriptor.
@@ -252,11 +268,7 @@ impl Controller {
     }
 
     fn start(&self, spec: ExecSpec, io: SessionIo) -> Result<Process, ControlError> {
-        let session = self.connect()?.exec(&spec)?;
-        Ok(Process {
-            pid: session.pid(),
-            session: Some((session, io)),
-        })
+        Ok(Process::new(self.connect()?.exec(&spec)?, io))
     }
 }
 
@@ -265,6 +277,15 @@ impl Controller {
 pub struct Process {
     pid: i32,
     session: Option<(Session, SessionIo)>,
+}
+
+impl Process {
+    fn new(session: Session, io: SessionIo) -> Self {
+        Self {
+            pid: session.pid(),
+            session: Some((session, io)),
+        }
+    }
 }
 
 #[cfg_attr(feature = "ffi", ffier::export(cfg = "unix"))]

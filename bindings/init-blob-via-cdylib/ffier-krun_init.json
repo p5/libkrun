@@ -708,6 +708,38 @@
           }
         },
         {
+          "name": "supervised_entrypoint",
+          "doc": [
+            " Wait up to `timeout_ms` for the host to start the configured Linux",
+            " workload. Only that command can run. Unlike [`Self::control_socket`],",
+            " this endpoint does not grant the host permission to exec other commands.",
+            " The workload must not replace PID 1. Zero expires immediately."
+          ],
+          "receiver": "mut",
+          "params": [
+            {
+              "name": "path",
+              "param_kind": "regular",
+              "type": "Path",
+              "ref_kind": "shared"
+            },
+            {
+              "name": "timeout_ms",
+              "param_kind": "regular",
+              "type": "u32"
+            }
+          ],
+          "ret": {
+            "return_kind": "value",
+            "type": "Self",
+            "ref_kind": "mut"
+          },
+          "ffi_name": "krun_init_builder_supervised_entrypoint",
+          "cfg": {
+            "kind": "unix"
+          }
+        },
+        {
           "name": "control_vsock_port",
           "doc": [
             " Override the guest vsock port of the control server."
@@ -837,6 +869,42 @@
             "c_convention": "out_param"
           },
           "ffi_name": "krun_init_controller_signal_entrypoint"
+        },
+        {
+          "name": "start_entrypoint",
+          "doc": [
+            " Start the guest-configured workload once on a supervised endpoint.",
+            " The guest receives EOF on stdin. Call [`Process::wait`] to relay its",
+            " output and signals and acknowledge its exit before guest shutdown."
+          ],
+          "receiver": "ref",
+          "params": [
+            {
+              "name": "stdout",
+              "param_kind": "regular",
+              "type": "BorrowedFd",
+              "type_args": [
+                "_"
+              ]
+            },
+            {
+              "name": "stderr",
+              "param_kind": "regular",
+              "type": "BorrowedFd",
+              "type_args": [
+                "_"
+              ]
+            }
+          ],
+          "ret": {
+            "return_kind": "result",
+            "ok": {
+              "type": "Process"
+            },
+            "err_type": "ControlError",
+            "c_convention": "handle_or_null"
+          },
+          "ffi_name": "krun_init_controller_start_entrypoint"
         },
         {
           "name": "exec_pipes",

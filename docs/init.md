@@ -92,6 +92,45 @@ relay ends and the guest process receives SIGHUP.
 When terminal input reaches EOF, queued terminal input is discarded and the
 guest process receives SIGHUP. Pipe input is drained before EOF.
 
+#### Supervising the initial workload
+
+On Linux, use `Builder::supervised_entrypoint(path, timeout_ms)` when the
+host should start the **configured** command once, collect its output and
+learn its exit status. This replaces the general exec service on that
+endpoint. The host can send signals to the workload but cannot choose its
+arguments, environment or identity. Enable this only when the guest trusts
+the host with application output and process control. An explicit
+`control_vsock_port` selects the port for either mode.
+
+Keep init as PID 1. If `workload_as_pid1(true)` is also set, init rejects
+the configuration before the workload starts. The guest starts its timer
+when it listens and shuts down without starting the workload if the
+deadline passes. A timeout of zero expires immediately.
+
+For a filesystem overlay use `apply_with_vsock` as above. For a Nitro
+Sandbox, package the matching `krun_init::INIT_BINARY` and
+`Config::config_bytes()` in the EIF as the init executable and
+`/.krun_config`. Include the command, or configure its block root, and
+make the virtio-vsock driver available before init starts. Map the same
+port with `VsockDevice::add_unix_port(port, path, true)` and add the
+device to the Sandbox manager. The Unix path stays on the host.
+
+Run the controller in a separate host process from `Vmm::run_and_exit`.
+Use `Controller::open`, then `Controller::start_entrypoint(stdout, stderr)`.
+The workload sees EOF on stdin. Call `Process::wait` promptly with an
+optional signal pipe. Use this pipe for signals during the session.
+The host drains both streams and acknowledges the final status before
+the guest shuts down. The return value is the shell exit code, including
+128 plus the signal for signal termination. The Sandbox VMM continues
+to report VM termination independently.
+
+There is no reconnect or second launch. Losing the controller terminates
+the supervised workload. The guest applies a five-second timeout to each
+blocking socket send. Partial writes can extend the total time. Once the
+guest sends the exit status, it waits up to five seconds for the host to
+acknowledge it, then powers off. Treat a disconnect before receiving the
+status as a failed session.
+
 ### 3. Cross-Crate Symbol Resolution
 
 When `krun-init-blob` is consumed as a standalone shared library (`libkrun_init.so`) or built with `feature = "ffi"`:

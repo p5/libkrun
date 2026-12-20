@@ -330,6 +330,15 @@ typedef void (*krun_init_builder_workload_as_pid1_fn)(KrunInitBuilder handle, bo
 void krun_init_builder_control_socket(KrunInitBuilder handle, KrunPath path);
 typedef void (*krun_init_builder_control_socket_fn)(KrunInitBuilder handle, KrunPath path);
 
+/**
+ * Wait up to `timeout_ms` for the host to start the configured Linux
+ * workload. Only that command can run. Unlike [`Self::control_socket`],
+ * this endpoint does not grant the host permission to exec other commands.
+ * The workload must not replace PID 1. Zero expires immediately.
+ */
+void krun_init_builder_supervised_entrypoint(KrunInitBuilder handle, KrunPath path, uint32_t timeout_ms);
+typedef void (*krun_init_builder_supervised_entrypoint_fn)(KrunInitBuilder handle, KrunPath path, uint32_t timeout_ms);
+
 /** Override the guest vsock port of the control server. */
 void krun_init_builder_control_vsock_port(KrunInitBuilder handle, uint32_t port);
 typedef void (*krun_init_builder_control_vsock_port_fn)(KrunInitBuilder handle, uint32_t port);
@@ -366,6 +375,14 @@ typedef KrunInitController (*krun_init_controller_open_fn)(KrunPath socket_path,
 /** Deliver `signal` to the guest's main workload. */
 KrunResult krun_init_controller_signal_entrypoint(KrunInitController handle, int32_t signal, KrunInitError* err_out);
 typedef KrunResult (*krun_init_controller_signal_entrypoint_fn)(KrunInitController handle, int32_t signal, KrunInitError* err_out);
+
+/**
+ * Start the guest-configured workload once on a supervised endpoint.
+ * The guest receives EOF on stdin. Call [`Process::wait`] to relay its
+ * output and signals and acknowledge its exit before guest shutdown.
+ */
+KrunInitProcess krun_init_controller_start_entrypoint(KrunInitController handle, int stdout_, int stderr_, KrunInitError* err_out);
+typedef KrunInitProcess (*krun_init_controller_start_entrypoint_fn)(KrunInitController handle, int stdout_, int stderr_, KrunInitError* err_out);
 
 /**
  * Start `request` with its stdio connected to the given descriptors,
