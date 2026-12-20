@@ -452,11 +452,22 @@ pub struct NitroSandboxDeviceManager<'vmm> {
     timeouts: Timeouts,
 }
 
-#[cfg(all(
-    feature = "aws-nitro-sandbox",
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg_attr(
+    feature = "ffi",
+    ffier::export(
+        send,
+        invariant('vmm),
+        cfg = r#"all(feature = "aws-nitro-sandbox", target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))"#
+    )
+)]
+#[cfg_attr(
+    not(feature = "ffi"),
+    cfg(all(
+        feature = "aws-nitro-sandbox",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))
+)]
 impl<'vmm> NitroSandboxDeviceManager<'vmm> {
     pub fn new() -> Self {
         Self::default()
@@ -475,11 +486,20 @@ impl<'vmm> NitroSandboxDeviceManager<'vmm> {
     }
 }
 
-#[cfg(all(
-    feature = "aws-nitro-sandbox",
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg_attr(
+    feature = "ffi",
+    ffier::export(
+        cfg = r#"all(feature = "aws-nitro-sandbox", target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))"#
+    )
+)]
+#[cfg_attr(
+    not(feature = "ffi"),
+    cfg(all(
+        feature = "aws-nitro-sandbox",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))
+)]
 impl<'vmm> DeviceManager<'vmm> for NitroSandboxDeviceManager<'vmm> {
     fn add(&mut self, device: impl AttachDevice<'vmm>) {
         self.devices.push(Box::new(device));

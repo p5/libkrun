@@ -174,7 +174,6 @@ impl Payload {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    #[cfg_attr(feature = "ffi", ffier(skip))]
     pub fn load_eif(path: &Path) -> Result<Self, PayloadError> {
         Ok(Self {
             kind: PayloadKind::NitroSandbox(SandboxImage::load(path)?),

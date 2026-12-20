@@ -72,11 +72,10 @@ cargo install --locked ffier-gen-c-header --version 0.4.1
 Platform predicates become C preprocessor guards automatically, so each
 consumer sees declarations for its target platform.
 
-TEE and Nitro change which API exists, so generation uses
-`--guard-features tee,aws-nitro`. When compiling a consumer, define
-`KRUN_CFG_FEATURE_TEE` and `KRUN_CFG_FEATURE_AWS_NITRO` only for features
-enabled in its library build; leave them undefined otherwise. These macros
-select header declarations, not the library's build features.
+Generation uses `--guard-features tee,aws-nitro,aws-nitro-sandbox`.
+Define `KRUN_CFG_FEATURE_TEE`, `KRUN_CFG_FEATURE_AWS_NITRO` or
+`KRUN_CFG_FEATURE_AWS_NITRO_SANDBOX` only for features enabled in the
+library build. These macros select the declarations visible to C consumers.
 
 Other optional features, such as `net`, `blk`, `gpu`, `input` and `vhost-user`,
 are assumed enabled during generation. The header can therefore declare

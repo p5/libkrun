@@ -128,13 +128,9 @@ debug: $(LIBRARY_DEBUG_$(OS)) libkrun.pc libkrun_init.pc
 # libkrun ffier API.
 #
 # Optional device API is emitted as if every unlisted feature were enabled.
-# `tee` and `aws-nitro` change which API exists, so the header guards both and
-# the consumer selects what its library was built with.
-#
-# Neither can be left assumed-enabled. `FsDevice` and `FsOverlay` are gated
-# `not(any(tee, aws-nitro))`, so assuming aws-nitro on would drop them from the
-# default header.
-GEN_HEADER_FFIER_FLAGS ?= --guard-features tee,aws-nitro
+# Guard the TEE and Nitro APIs independently. Assuming tee or aws-nitro
+# would hide FsDevice and FsOverlay from the default header.
+GEN_HEADER_FFIER_FLAGS ?= --guard-features tee,aws-nitro,aws-nitro-sandbox
 
 gen-libkrun-bindings:
 	cargo build -p libkrun --features ffi,input $(FEATURE_FLAGS)

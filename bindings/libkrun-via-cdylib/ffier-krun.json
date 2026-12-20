@@ -423,6 +423,20 @@
       },
       "type_tag": 16777225
     },
+    "NitroSandboxDeviceManager": {
+      "kind": {
+        "handle": {
+          "c_name": "KrunNitroSandboxDeviceManager"
+        }
+      },
+      "type_tag": 16777259,
+      "lifetime_params": [
+        {
+          "name": "vmm",
+          "variance": "invariant"
+        }
+      ]
+    },
     "OwnedFd": {
       "kind": {
         "alias": {
@@ -1712,6 +1726,58 @@
           "ffi_name": "krun_payload_append_cmdline"
         },
         {
+          "name": "load_eif",
+          "doc": [
+            " Load a v4 PCIe virtio EIF for a direct-mode Nitro Sandbox.",
+            " The parent can read and modify guest memory. The caller must authenticate",
+            " the image. The command line is embedded in the EIF."
+          ],
+          "receiver": "none",
+          "params": [
+            {
+              "name": "path",
+              "param_kind": "regular",
+              "type": "Path",
+              "ref_kind": "shared"
+            }
+          ],
+          "ret": {
+            "return_kind": "result",
+            "ok": {
+              "type": "Payload"
+            },
+            "err_type": "PayloadError",
+            "c_convention": "handle_or_null"
+          },
+          "ffi_name": "krun_payload_load_eif",
+          "cfg": {
+            "kind": "all",
+            "value": [
+              {
+                "kind": "feature",
+                "value": "aws-nitro-sandbox"
+              },
+              {
+                "kind": "target_os",
+                "value": "linux"
+              },
+              {
+                "kind": "any",
+                "value": [
+                  {
+                    "kind": "target_arch",
+                    "value": "x86_64"
+                  },
+                  {
+                    "kind": "target_arch",
+                    "value": "aarch64"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
           "name": "nitro_enclave",
           "receiver": "none",
           "params": [
@@ -1925,6 +1991,92 @@
       "cfg": {
         "kind": "feature",
         "value": "aws-nitro"
+      }
+    },
+    {
+      "name": "NitroSandboxDeviceManager",
+      "destroy_ffi_name": "krun_nitro_sandbox_device_manager_destroy",
+      "thread_safety": {
+        "send": true
+      },
+      "methods": [
+        {
+          "name": "new",
+          "receiver": "none",
+          "params": [],
+          "ret": {
+            "return_kind": "value",
+            "type": "NitroSandboxDeviceManager",
+            "type_args": [
+              "vmm"
+            ]
+          },
+          "ffi_name": "krun_nitro_sandbox_device_manager_new"
+        },
+        {
+          "name": "set_activation_timeout_ms",
+          "doc": [
+            " Maximum wait for all disks to negotiate after launch (default 60 s).",
+            " Zero disables the deadline."
+          ],
+          "receiver": "mut",
+          "params": [
+            {
+              "name": "ms",
+              "param_kind": "regular",
+              "type": "u32"
+            }
+          ],
+          "ret": {
+            "return_kind": "void"
+          },
+          "ffi_name": "krun_nitro_sandbox_device_manager_set_activation_timeout_ms"
+        },
+        {
+          "name": "set_poweroff_timeout_ms",
+          "doc": [
+            " Maximum wait for termination after a disk reset (default 5 s).",
+            " Zero rejects a reset immediately."
+          ],
+          "receiver": "mut",
+          "params": [
+            {
+              "name": "ms",
+              "param_kind": "regular",
+              "type": "u32"
+            }
+          ],
+          "ret": {
+            "return_kind": "void"
+          },
+          "ffi_name": "krun_nitro_sandbox_device_manager_set_poweroff_timeout_ms"
+        }
+      ],
+      "cfg": {
+        "kind": "all",
+        "value": [
+          {
+            "kind": "feature",
+            "value": "aws-nitro-sandbox"
+          },
+          {
+            "kind": "target_os",
+            "value": "linux"
+          },
+          {
+            "kind": "any",
+            "value": [
+              {
+                "kind": "target_arch",
+                "value": "x86_64"
+              },
+              {
+                "kind": "target_arch",
+                "value": "aarch64"
+              }
+            ]
+          }
+        ]
       }
     },
     {
@@ -2383,7 +2535,11 @@
             " to start. A fatal event loop error runs the VM's exit observers and",
             " exits the host process with status 1.",
             "",
-            " Guest termination exits the host process with the guest's exit status.",
+            " Nitro Sandbox termination exits with status 0. The driver cannot report",
+            " the guest application's status. The classic Nitro launcher obtains it",
+            " from its guest agent.",
+            "",
+            " For a conventional VM, guest termination exits with the guest's status.",
             " The first applicable source determines that status.",
             " - The virtiofs exit-code ioctl (`0x7602` on `/`), when enabled on an",
             "   overlay via `FsOverlay::set_exit_code_ioctl(true)`",
@@ -6042,6 +6198,65 @@
               {
                 "kind": "target_os",
                 "value": "windows"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "trait_name": "DeviceManager",
+      "struct_name": "NitroSandboxDeviceManager",
+      "lifetimes": [
+        "vmm"
+      ],
+      "trait_lifetime_args": [
+        "vmm"
+      ],
+      "struct_lifetime_args": [
+        "vmm"
+      ],
+      "methods": [
+        {
+          "name": "add",
+          "receiver": "mut",
+          "params": [
+            {
+              "name": "device",
+              "param_kind": "impl_trait",
+              "trait_name": "AttachDevice",
+              "type_args": [
+                "vmm"
+              ]
+            }
+          ],
+          "ret": {
+            "return_kind": "void"
+          },
+          "ffi_name": "krun_nitro_sandbox_device_manager_add"
+        }
+      ],
+      "cfg": {
+        "kind": "all",
+        "value": [
+          {
+            "kind": "feature",
+            "value": "aws-nitro-sandbox"
+          },
+          {
+            "kind": "target_os",
+            "value": "linux"
+          },
+          {
+            "kind": "any",
+            "value": [
+              {
+                "kind": "target_arch",
+                "value": "x86_64"
+              },
+              {
+                "kind": "target_arch",
+                "value": "aarch64"
               }
             ]
           }

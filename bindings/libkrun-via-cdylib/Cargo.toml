@@ -22,6 +22,7 @@ input = []
 vhost-user = []
 tee = []
 aws-nitro = []
+aws-nitro-sandbox = ["blk"]
 
 [build-dependencies]
 ffier-gen-rust-client = "0.4.1"

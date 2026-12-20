@@ -30,7 +30,7 @@ The sandbox backend needs no classic enclave launcher or guest agent.
 ## Rust usage
 
 Enable the libkrun feature `aws-nitro-sandbox` or use `make debug AWS_NITRO_SANDBOX=1`
-for the workspace build. The new API is Rust-only. Run each sandbox in a
+for the workspace build. Run each sandbox in a
 dedicated worker process because `run_and_exit` exits the caller.
 
 ```rust
@@ -98,6 +98,38 @@ Startup failures return `StartError`. After launch, event loop failure exits
 the worker with status 1. Normal VM termination exits with status 0. The
 driver cannot report guest application success. Verify results through an
 application-specific receipt. See [host isolation](security-model.md).
+
+## C bindings
+
+Build with `make AWS_NITRO_SANDBOX=1` and define
+`KRUN_CFG_FEATURE_AWS_NITRO_SANDBOX` before including `libkrun.h`.
+The manager consumes the block device. The builder consumes the manager
+and the payload. Set CPU count and RAM on the builder before building.
+
+```c
+#define KRUN_CFG_FEATURE_AWS_NITRO_SANDBOX
+#include <libkrun.h>
+
+bool configure_sandbox(KrunVmmBuilder builder, KrunError *error)
+{
+    KrunPayload payload = krun_payload_load_eif(KRUN_PATH("guest.eif"), error);
+    if (!payload)
+        return false;
+    KrunBlockDevice disk = krun_block_device_new(
+        KRUN_STR("data"), KRUN_PATH("data.raw"), KRUN_DISK_FORMAT_RAW, error);
+    if (!disk) {
+        krun_payload_destroy(payload);
+        return false;
+    }
+    KrunNitroSandboxDeviceManager devices = krun_nitro_sandbox_device_manager_new();
+    krun_nitro_sandbox_device_manager_add(devices, disk);
+    krun_vmm_builder_devices(builder, devices);
+    krun_vmm_builder_payload(builder, payload);
+    return true;
+}
+```
+
+On failure, inspect the error and release it with `krun_error_destroy`.
 
 ## Verification
 

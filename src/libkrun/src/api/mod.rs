@@ -115,6 +115,11 @@ ffier::library_definition!("krun", library_tag = 1,
     crate::api::payload::Payload = 8,
     #[cfg(feature = "aws-nitro")]
     crate::NitroConfig = 9,
+    #[cfg(all(feature = "aws-nitro-sandbox", target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    crate::api::device_builders::NitroSandboxDeviceManager<'_> = 43,
+    #[cfg(all(feature = "aws-nitro-sandbox", target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    crate::api::device_builders::DeviceManager
+        for crate::api::device_builders::NitroSandboxDeviceManager,
     crate::api::vmm_builder::VmmBuilder<'_> = 10,
     crate::api::vmm_builder::Vmm<'_> = 11,
     crate::api::vmm_builder::VmmHandle = 21,

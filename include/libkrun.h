@@ -36,6 +36,7 @@ typedef void* KrunConsoleBuilder;
 typedef void* KrunFsOverlay;
 typedef void* KrunPayload;
 typedef void* KrunNitroConfig;
+typedef void* KrunNitroSandboxDeviceManager;
 typedef void* KrunVmmBuilder;
 typedef void* KrunVmm;
 typedef void* KrunVmmHandle;
@@ -51,7 +52,7 @@ typedef void* KrunInputDevice;
 typedef void* KrunDisplayInfoWriter;
 typedef void* KrunEventRx;
 typedef void* KrunAttachDevice; /* KrunRtcDevice | KrunFsDevice | KrunConsoleDevice | KrunBlockDevice | KrunNetDevice | KrunGpuDevice | KrunInputDevice | KrunVhostUserDevice | KrunBalloonDevice | KrunRngDevice | KrunVsockDevice */
-typedef void* KrunDeviceManager; /* KrunMmioDeviceManager | KrunPciDeviceManager */
+typedef void* KrunDeviceManager; /* KrunMmioDeviceManager | KrunPciDeviceManager | KrunNitroSandboxDeviceManager */
 typedef void* KrunDisplayBackend; /* KrunVtableDisplayBackend */
 typedef void* KrunDisplayContext; /* KrunVtableDisplayContext */
 typedef void* KrunError; /* KrunDisplayBackendError | KrunInputBackendError | KrunConfigurationError | KrunPayloadError | KrunStartError | KrunVmControlError | KrunLogError | KrunVtableError */
@@ -62,7 +63,7 @@ typedef void* KrunPushStr; /* KrunVtablePushStr */
 #ifndef KRUN_PRIMITIVES_DEFINED
 #define KRUN_PRIMITIVES_DEFINED
 
-typedef void* KrunObject; /* KrunConfigurationError | KrunPayloadError | KrunStartError | KrunVmControlError | KrunLogError | KrunDisplayBackendError | KrunInputBackendError | KrunMmioDeviceManager | KrunPciDeviceManager | KrunFsDevice | KrunConsoleDevice | KrunConsoleBuilder | KrunFsOverlay | KrunPayload | KrunNitroConfig | KrunVmmBuilder | KrunVmm | KrunVmmHandle | KrunBalloonDevice | KrunRngDevice | KrunRtcDevice | KrunVsockDevice | KrunBlockDevice | KrunNetDevice | KrunVhostUserDevice | KrunGpuDevice | KrunInputDevice | KrunDisplayInfoWriter | KrunEventRx */
+typedef void* KrunObject; /* KrunConfigurationError | KrunPayloadError | KrunStartError | KrunVmControlError | KrunLogError | KrunDisplayBackendError | KrunInputBackendError | KrunMmioDeviceManager | KrunPciDeviceManager | KrunFsDevice | KrunConsoleDevice | KrunConsoleBuilder | KrunFsOverlay | KrunPayload | KrunNitroConfig | KrunNitroSandboxDeviceManager | KrunVmmBuilder | KrunVmm | KrunVmmHandle | KrunBalloonDevice | KrunRngDevice | KrunRtcDevice | KrunVsockDevice | KrunBlockDevice | KrunNetDevice | KrunVhostUserDevice | KrunGpuDevice | KrunInputDevice | KrunDisplayInfoWriter | KrunEventRx */
 
 typedef uint64_t KrunResult;
 #define KRUN_RESULT_SUCCESS 0
@@ -724,6 +725,16 @@ typedef KrunStr (*krun_payload_cmdline_fn)(KrunPayload handle);
 void krun_payload_append_cmdline(KrunPayload handle, KrunStr extra);
 typedef void (*krun_payload_append_cmdline_fn)(KrunPayload handle, KrunStr extra);
 
+#if (defined(KRUN_CFG_FEATURE_AWS_NITRO_SANDBOX) && (defined(__linux__) && !defined(__ANDROID__)) && ((defined(__x86_64__) || defined(_M_X64)) || (defined(__aarch64__) || defined(_M_ARM64))))
+/**
+ * Load a v4 PCIe virtio EIF for a direct-mode Nitro Sandbox.
+ * The parent can read and modify guest memory. The caller must authenticate
+ * the image. The command line is embedded in the EIF.
+ */
+KrunPayload krun_payload_load_eif(KrunPath path, KrunError* err_out);
+typedef KrunPayload (*krun_payload_load_eif_fn)(KrunPath path, KrunError* err_out);
+#endif
+
 #if defined(KRUN_CFG_FEATURE_AWS_NITRO)
 KrunPayload krun_payload_nitro_enclave(KrunNitroConfig config /* consumed, also on failure */, KrunError* err_out);
 typedef KrunPayload (*krun_payload_nitro_enclave_fn)(KrunNitroConfig config /* consumed, also on failure */, KrunError* err_out);
@@ -777,6 +788,32 @@ typedef void (*krun_nitro_config_debug_fn)(KrunNitroConfig handle, bool enable);
 
 void krun_nitro_config_destroy(KrunNitroConfig handle);
 typedef void (*krun_nitro_config_destroy_fn)(KrunNitroConfig handle);
+#endif
+
+#if (defined(KRUN_CFG_FEATURE_AWS_NITRO_SANDBOX) && (defined(__linux__) && !defined(__ANDROID__)) && ((defined(__x86_64__) || defined(_M_X64)) || (defined(__aarch64__) || defined(_M_ARM64))))
+/* ========================================================================
+ * NitroSandboxDeviceManager
+ * ======================================================================== */
+
+KrunNitroSandboxDeviceManager krun_nitro_sandbox_device_manager_new(void);
+typedef KrunNitroSandboxDeviceManager (*krun_nitro_sandbox_device_manager_new_fn)(void);
+
+/**
+ * Maximum wait for all disks to negotiate after launch (default 60 s).
+ * Zero disables the deadline.
+ */
+void krun_nitro_sandbox_device_manager_set_activation_timeout_ms(KrunNitroSandboxDeviceManager handle, uint32_t ms);
+typedef void (*krun_nitro_sandbox_device_manager_set_activation_timeout_ms_fn)(KrunNitroSandboxDeviceManager handle, uint32_t ms);
+
+/**
+ * Maximum wait for termination after a disk reset (default 5 s).
+ * Zero rejects a reset immediately.
+ */
+void krun_nitro_sandbox_device_manager_set_poweroff_timeout_ms(KrunNitroSandboxDeviceManager handle, uint32_t ms);
+typedef void (*krun_nitro_sandbox_device_manager_set_poweroff_timeout_ms_fn)(KrunNitroSandboxDeviceManager handle, uint32_t ms);
+
+void krun_nitro_sandbox_device_manager_destroy(KrunNitroSandboxDeviceManager handle);
+typedef void (*krun_nitro_sandbox_device_manager_destroy_fn)(KrunNitroSandboxDeviceManager handle);
 #endif
 
 /* ========================================================================
@@ -919,7 +956,11 @@ typedef KrunVmmHandle (*krun_vmm_handle_fn)(KrunVmm handle, KrunError* err_out);
  * to start. A fatal event loop error runs the VM's exit observers and
  * exits the host process with status 1.
  *
- * Guest termination exits the host process with the guest's exit status.
+ * Nitro Sandbox termination exits with status 0. The driver cannot report
+ * the guest application's status. The classic Nitro launcher obtains it
+ * from its guest agent.
+ *
+ * For a conventional VM, guest termination exits with the guest's status.
  * The first applicable source determines that status.
  * - The virtiofs exit-code ioctl (`0x7602` on `/`), when enabled on an
  *   overlay via `FsOverlay::set_exit_code_ioctl(true)`
@@ -1884,6 +1925,11 @@ typedef void (*krun_mmio_device_manager_add_fn)(KrunMmioDeviceManager handle, Kr
 #if ((defined(__x86_64__) || defined(_M_X64)) && ((defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32)))
 void krun_pci_device_manager_add(KrunPciDeviceManager handle, KrunAttachDevice device /* owned callback; valid until release; Send; trait arguments: 'vmm */);
 typedef void (*krun_pci_device_manager_add_fn)(KrunPciDeviceManager handle, KrunAttachDevice device /* owned callback; valid until release; Send; trait arguments: 'vmm */);
+#endif
+
+#if (defined(KRUN_CFG_FEATURE_AWS_NITRO_SANDBOX) && (defined(__linux__) && !defined(__ANDROID__)) && ((defined(__x86_64__) || defined(_M_X64)) || (defined(__aarch64__) || defined(_M_ARM64))))
+void krun_nitro_sandbox_device_manager_add(KrunNitroSandboxDeviceManager handle, KrunAttachDevice device /* owned callback; valid until release; Send; trait arguments: 'vmm */);
+typedef void (*krun_nitro_sandbox_device_manager_add_fn)(KrunNitroSandboxDeviceManager handle, KrunAttachDevice device /* owned callback; valid until release; Send; trait arguments: 'vmm */);
 #endif
 
 uint32_t krun_display_backend_error_code(KrunDisplayBackendError handle);
