@@ -217,3 +217,6 @@ ffier::library_definition!("krun", library_tag = 1,
     #[cfg(feature = "gpu")]
     bitflags crate::api::device_builders::GpuCapset,
 );
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod sandbox;
