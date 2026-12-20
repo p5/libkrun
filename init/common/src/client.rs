@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::io;
+use std::io::{self, Write};
 use std::mem;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -233,12 +233,23 @@ impl Connection {
     }
 
     /// Start a process in the guest. I/O is relayed by [`Session::run`].
-    pub fn exec(mut self, spec: &ExecSpec) -> Result<Session, ClientError> {
-        control::write(&mut self.stream, &Request::Exec(spec.clone()))?;
+    pub fn exec(self, spec: &ExecSpec) -> Result<Session, ClientError> {
+        self.start(Request::Exec(spec.clone()))
+    }
+
+    /// Start only the command configured by the guest.
+    /// The entrypoint reads from /dev/null, so the relay ignores host input.
+    pub fn start_entrypoint(self) -> Result<Session, ClientError> {
+        self.start(Request::StartEntrypoint)
+    }
+
+    fn start(mut self, request: Request) -> Result<Session, ClientError> {
+        control::write(&mut self.stream, &request)?;
         match control::read::<Response>(&mut self.stream)? {
             Response::Started { pid } => Ok(Session {
                 stream: self.stream,
                 pid,
+                supervised: matches!(request, Request::StartEntrypoint),
             }),
             Response::Failed(f) if f.errno == libc::ENOENT => {
                 Err(ClientError::ExecutableNotFound(f))
@@ -432,6 +443,7 @@ const READABLE: libc::c_short = libc::POLLIN | libc::POLLHUP | libc::POLLERR;
 /// A process running in the guest.
 #[derive(Debug)]
 pub struct Session {
+    supervised: bool,
     stream: UnixStream,
     pid: i32,
 }
@@ -449,13 +461,21 @@ impl Session {
     /// the guest pty to the size of the host terminal, everything else is
     /// forwarded to the process.
     pub fn run(self, io: SessionIo, signals: Option<OwnedFd>) -> Result<ExitStatus, ClientError> {
-        let Session { stream, pid: _ } = self;
+        let Session {
+            stream, supervised, ..
+        } = self;
         let (input, output, errput, tty) = match io {
             SessionIo::Pipes {
                 stdin,
                 stdout,
                 stderr,
-            } => (stdin, stdout, Some(stderr), false),
+            } => (
+                if supervised { None } else { stdin },
+                stdout,
+                Some(stderr),
+                false,
+            ),
+            SessionIo::Tty(fd) if supervised => (None, fd, None, false),
             SessionIo::Tty(fd) => {
                 let output = fd.as_fd().try_clone_to_owned()?;
                 (Some(fd), output, None, true)
@@ -476,10 +496,19 @@ impl Session {
             tty,
             signals,
         };
-        if relay.input.is_none() {
+        if relay.input.is_none() && !supervised {
             relay.queue(&Request::StdinEof);
         }
-        relay.run()
+        let status = relay.run()?;
+        if supervised {
+            // Complete any partially sent signal before acknowledging the exit.
+            relay
+                .stream
+                .set_write_timeout(Some(Duration::from_secs(5)))?;
+            relay.stream.write_all(relay.outbound.make_contiguous())?;
+            control::write(&mut relay.stream, &Request::ExitAck)?;
+        }
+        Ok(status)
     }
 }
 

@@ -3,7 +3,7 @@
 //! Guest side of the control protocol: accept connections from the host on a
 //! vsock port, spawn processes and relay their I/O, deliver signals.
 //!
-//! Processes are started through a short-lived helper child (double fork) so
+//! Additional processes are started through a short-lived helper child (double fork) so
 //! that the server never has to reap them itself: init keeps its plain
 //! `waitpid(-1)` loop, and the server works the same inside init and in
 //! tests. The helper hands back a pidfd for the process, which keeps signal
@@ -25,6 +25,8 @@ use krun_init_common::control::{
     self, ExecSpec, ExitStatus, Failure, IO_CHUNK_LEN, PROTOCOL_VERSION, Request, Response,
     STDIN_WINDOW, WindowSize,
 };
+
+mod entrypoint;
 
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
@@ -200,6 +202,26 @@ fn failure(errno: i32, what: &str) -> Failure {
     }
 }
 
+fn hello(io: &mut (impl Read + Write)) -> io::Result<bool> {
+    match control::read::<Request>(io)? {
+        Request::Hello { version } if version == PROTOCOL_VERSION => {}
+        Request::Hello { .. } => {
+            let f = failure(libc::EPROTONOSUPPORT, "protocol version");
+            control::write(io, &Response::Failed(f))?;
+            return Ok(false);
+        }
+        _ => return Err(invalid("expected hello")),
+    }
+    control::write(
+        io,
+        &Response::Hello {
+            version: PROTOCOL_VERSION,
+        },
+    )?;
+
+    Ok(true)
+}
+
 /// Serve one connection until its request is complete.
 pub fn handle_connection(
     sock: OwnedFd,
@@ -209,20 +231,9 @@ pub fn handle_connection(
     let sock = Arc::new(sock);
     let mut io = FdIo(sock.as_fd());
 
-    match control::read::<Request>(&mut io)? {
-        Request::Hello { version } if version == PROTOCOL_VERSION => {}
-        Request::Hello { .. } => {
-            let f = failure(libc::EPROTONOSUPPORT, "protocol version");
-            return control::write(&mut io, &Response::Failed(f));
-        }
-        _ => return Err(invalid("expected hello")),
+    if !hello(&mut io)? {
+        return Ok(());
     }
-    control::write(
-        &mut io,
-        &Response::Hello {
-            version: PROTOCOL_VERSION,
-        },
-    )?;
 
     // Controller::open only checks that the guest answers, then hangs up.
     let request = match control::read::<Request>(&mut io) {
@@ -827,8 +838,12 @@ fn drain(
     buf: &mut [u8],
 ) -> io::Result<()> {
     set_nonblocking(src.as_fd())?;
+    // A descendant can refill an inherited pipe indefinitely after the workload
+    // exits. One pipe capacity covers all pending output. PTYs have no pipe size.
+    let capacity = unsafe { libc::fcntl(src.as_raw_fd(), libc::F_GETPIPE_SZ) };
+    let mut pending = FdIo(src.as_fd()).take(u64::try_from(capacity).unwrap_or(u64::MAX));
     loop {
-        match FdIo(src.as_fd()).read(buf) {
+        match pending.read(buf) {
             Ok(0) => return Ok(()),
             Ok(n) => {
                 let data = buf[..n].to_vec();
@@ -1089,6 +1104,33 @@ mod tests {
             let _ = done.send(());
         });
         assert!(stopped.recv_timeout(Duration::from_secs(3)).is_ok());
+    }
+
+    #[test]
+    fn final_drain_does_not_follow_an_inherited_pipe_forever() {
+        let (read, write) = pipe_pair();
+        let capacity = unsafe { libc::fcntl(read.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
+        let size = usize::try_from(capacity).unwrap();
+        let (mut host, guest) = UnixStream::pair().unwrap();
+        let guest = OwnedFd::from(guest);
+        let mut sink = File::from(write);
+        sink.write_all(&vec![1; size]).unwrap();
+
+        // Hold the output lock so the descendant refills the pipe between reads.
+        let writer = Mutex::new(());
+        let guard = writer.lock().unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| drain(&guest, &writer, &read, false, &mut vec![0; size]).unwrap());
+            sink.write_all(b"late").unwrap();
+            drop(guard);
+            assert_eq!(
+                control::read::<Response>(&mut host).unwrap(),
+                Response::Stdout(vec![1; size])
+            );
+        });
+        let mut remaining = [0; 4];
+        File::from(read).read_exact(&mut remaining).unwrap();
+        assert_eq!(&remaining, b"late");
     }
 
     #[test]

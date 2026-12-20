@@ -9,6 +9,8 @@
 //! - an [`Request::Exec`] followed by a stream of stdin, resize and signal
 //!   requests, answered by output and stdin credit messages ending in
 //!   [`Response::Exited`];
+//! - a [`Request::StartEntrypoint`] on a supervised endpoint, followed by
+//!   signals and output, ending with [`Response::Exited`] and [`Request::ExitAck`];
 //! - a [`Request::SignalEntrypoint`], answered by [`Response::Ok`].
 //!
 //! Messages are bincode-encoded serde values, one after the other, with no
@@ -67,6 +69,8 @@ pub enum Request {
     StdinEof,
     Resize(WindowSize),
     Signal { signal: i32 },
+    StartEntrypoint,
+    ExitAck,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

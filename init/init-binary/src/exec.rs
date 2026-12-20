@@ -80,6 +80,15 @@ fn set_exit_code(code: i32) {
 #[cfg(not(target_os = "linux"))]
 fn set_exit_code(_code: i32) {}
 
+#[cfg(target_os = "linux")]
+pub fn poweroff(code: i32) -> ! {
+    // A reset can leave an Arm Nitro Sandbox waiting for a new device negotiation.
+    set_exit_code(code);
+    unistd::sync();
+    let _ = reboot::reboot(RebootMode::RB_POWER_OFF);
+    process::exit(code)
+}
+
 pub fn shutdown(code: i32) -> ! {
     set_exit_code(code);
     unistd::sync();
@@ -170,6 +179,15 @@ fn exec_workload(
     #[cfg(target_os = "freebsd")]
     crate::freebsd::open_console();
 
+    exec_configured(argv, env, rlimits, user)
+}
+
+pub(crate) fn exec_configured(
+    argv: &[String],
+    env: &[String],
+    rlimits: &[ResourceLimit],
+    user: Option<&User>,
+) -> i32 {
     for limit in rlimits {
         if let Err(e) = limit.apply() {
             eprintln!("setrlimit {:?}: {e}", limit.name());

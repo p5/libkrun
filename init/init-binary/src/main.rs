@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use krun_init_common::init_schema::ConfigSchema;
 #[cfg(target_os = "linux")]
 use nix::sys::signal::{SigSet, Signal};
 #[cfg(target_os = "linux")]
@@ -96,10 +97,27 @@ fn start() -> Result<()> {
     #[cfg(not(target_os = "freebsd"))]
     let cfg = config::load(None)?;
 
+    #[cfg(target_os = "linux")]
+    let supervised = cfg
+        .control_server
+        .as_ref()
+        .is_some_and(|c| c.entrypoint_timeout_ms.is_some());
+    let result = run(cfg);
+    #[cfg(target_os = "linux")]
+    if cfg!(target_arch = "aarch64") && supervised {
+        exec::poweroff(result.unwrap_or_else(|e| {
+            eprintln!("{e:#}");
+            125
+        }));
+    }
+    exec::shutdown(result?)
+}
+
+fn run(cfg: ConfigSchema) -> Result<i32> {
     // The virtio-fs exit-code ioctl is unavailable after a block root pivot.
     if cfg.process.args.first().is_none_or(String::is_empty) {
         eprintln!("no workload command in the init configuration");
-        exec::shutdown(127);
+        return Ok(127);
     }
     let rlimits = env::resolve_rlimits(&cfg.rlimits)?;
 
@@ -146,6 +164,30 @@ fn start() -> Result<()> {
 
     #[cfg(feature = "timesync")]
     timesync::run();
+
+    if let Some(control) = &cfg.control_server
+        && let Some(timeout) = control.entrypoint_timeout_ms
+    {
+        #[cfg(not(target_os = "linux"))]
+        anyhow::bail!("supervised entrypoints require Linux");
+        #[cfg(target_os = "linux")]
+        {
+            anyhow::ensure!(
+                !cfg.workload_as_pid1,
+                "a supervised workload cannot be PID 1"
+            );
+            let server = server::Server::bind(control.vsock_port)?;
+            let code = server.supervise(timeout, || {
+                exec::exec_configured(
+                    &cfg.process.args,
+                    &config::workload_env(&cfg.process.env),
+                    &rlimits,
+                    cfg.process.user.as_ref(),
+                )
+            })?;
+            return Ok(code);
+        }
+    }
 
     #[cfg(target_os = "linux")]
     let control_server = cfg.control_server.and_then(|control| {

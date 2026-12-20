@@ -115,6 +115,9 @@ pub struct RootDisk {
 #[serde(deny_unknown_fields)]
 pub struct ControlServerConfig {
     pub vsock_port: u32,
+    /// Wait for a single host attachment instead of accepting exec requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entrypoint_timeout_ms: Option<u32>,
 }
 
 /// Config envelope.
@@ -165,7 +168,10 @@ mod tests {
                 source: "tmpfs".into(),
             }],
             dhcp: true,
-            control_server: Some(ControlServerConfig { vsock_port: 7 }),
+            control_server: Some(ControlServerConfig {
+                vsock_port: 7,
+                entrypoint_timeout_ms: None,
+            }),
             ..Default::default()
         };
         let json = serde_json::to_vec(&config).unwrap();

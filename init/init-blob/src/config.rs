@@ -498,6 +498,7 @@ impl Builder {
         #[cfg(unix)]
         if control.is_some() {
             self.inner.control_server = Some(ControlServerConfig {
+                entrypoint_timeout_ms: None,
                 vsock_port: self.control_vsock_port,
             });
         }
