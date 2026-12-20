@@ -1,8 +1,8 @@
 # Nitro Sandbox backend
 
-The Nitro Sandbox backend supports Linux x86_64. It runs a prebuilt EIF in direct
-mode with dedicated CPUs, static memory on node zero, and optional block
-disks. **The parent can read and modify guest memory.** Direct
+The Nitro Sandbox backend supports Linux x86_64 and aarch64. It runs a prebuilt EIF
+in direct mode with dedicated CPUs, static memory on node zero and
+optional disks. **The parent can read and modify guest memory.** Direct
 mode does not provide attestation. This path is separate from the classic
 `aws-nitro` payload and its vsock-based application launcher.
 
@@ -49,10 +49,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Use a trusted v4 x86_64 EIF with PCIe and general virtio capability bits, an
-EFI-bootable kernel, initramfs and its own command line. The loader checks
-image framing and bounds. It does not authenticate the image. Boot from
-the initramfs, which must have PCI and virtio-blk support to use the disk.
+Use a trusted v4 EIF for the parent architecture with PCIe and general
+virtio capability bits, an EFI-bootable kernel, initramfs and its own command
+line. The loader checks image framing and bounds. It does not authenticate
+the image. Boot from the initramfs, which must have PCI and virtio-blk
+support to use the disk.
+
+| Parent | EFI kernel | EIF flags | Low RAM range | High RAM starts |
+| --- | --- | --- | --- | --- |
+| x86_64 | `bzImage` | `0x0240` | 0 to 2 GiB | 4 GiB |
+| aarch64 (Graviton) | `Image` | `0x0241` | 1 to 2 GiB | 16 GiB |
+
+Build the kernel with `CONFIG_EFI_STUB=y`. The firmware reserves the gap
+between low and high RAM for devices. The driver reports the image load
+offset relative to the first RAM region. On Graviton the image and its
+offset must fit in the first 1 GiB even when the sandbox has more RAM.
+Both architectures use the same VM creation flags for this profile (`0x0242`).
 
 The payload owns a copy of the EIF. The builder checks RAM fit, device types
 and incompatible options. Omit `.devices(...)` for a diskless boot. Call
@@ -108,6 +120,8 @@ application-specific receipt. See [host isolation](security-model.md).
 3. On a supported parent, record the driver version, free slots, CPU pool
    and reserved contiguous memory. Use Firecracker as a control with the
    same EIF and hardware settings. Test diskless boot and shutdown first.
+   On Graviton test both 1024 and 1026 MiB to exercise the first split
+   above the low RAM limit. On x86_64 use 2048 and 2050 MiB.
    Next, have guest A write a fresh marker, fsync, unmount and power off.
    Have guest B verify it after reattaching the disk. Check a fresh disk as
    a negative control. Compare resource counters after repeated launches,
