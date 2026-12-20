@@ -842,6 +842,15 @@ typedef KrunVmmBuilder (*krun_vmm_builder_new_fn)(void);
 KrunResult krun_vmm_builder_vcpus(KrunVmmBuilder handle, uint8_t count, KrunError* err_out);
 typedef KrunResult (*krun_vmm_builder_vcpus_fn)(KrunVmmBuilder handle, uint8_t count, KrunError* err_out);
 
+#if (defined(KRUN_CFG_FEATURE_AWS_NITRO_SANDBOX) && (defined(__linux__) && !defined(__ANDROID__)) && ((defined(__x86_64__) || defined(_M_X64)) || (defined(__aarch64__) || defined(_M_ARM64))))
+/**
+ * Share the parent CPUs for a Nitro Sandbox. Dedicated CPUs are the default.
+ * The EIF's CPU overcommit flag must match this setting.
+ */
+void krun_vmm_builder_nitro_cpu_overcommit(KrunVmmBuilder handle, bool enabled);
+typedef void (*krun_vmm_builder_nitro_cpu_overcommit_fn)(KrunVmmBuilder handle, bool enabled);
+#endif
+
 KrunResult krun_vmm_builder_ram_mib(KrunVmmBuilder handle, uint32_t mib, KrunError* err_out);
 typedef KrunResult (*krun_vmm_builder_ram_mib_fn)(KrunVmmBuilder handle, uint32_t mib, KrunError* err_out);
 

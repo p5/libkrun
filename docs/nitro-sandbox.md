@@ -1,7 +1,7 @@
 # Nitro Sandbox backend
 
 The Nitro Sandbox backend runs a prebuilt EIF on Linux x86_64 and aarch64
-with dedicated CPUs, static memory on node zero and optional disks. It is
+with dedicated or shared CPUs, static memory on node zero and optional disks. It is
 separate from the classic `aws-nitro` payload and its vsock application launcher.
 
 ## Choosing an isolation mode
@@ -89,13 +89,26 @@ Build the kernel with `CONFIG_EFI_STUB=y`. The firmware reserves the gap
 between low and high RAM for devices. The driver reports the image load
 offset relative to the first RAM region. On Graviton the image and its
 offset must fit in the first 1 GiB even when the sandbox has more RAM.
-On both architectures the VM creation flags are `0x0242` for direct mode
+With dedicated CPUs the VM creation flags are `0x0242` for direct mode
 and `0x0240` for confidential mode. Debug mode is disabled.
 
 The payload owns a copy of the EIF. The builder checks RAM fit, device types
 and incompatible options. Omit `.devices(...)` for a diskless boot. Call
 `devices.add(...)` for each disk. Each disk has its own single queue.
-The CPU pool must have enough dedicated cores for the selected vCPU count.
+
+## CPU overcommit
+
+By default the sandbox takes dedicated cores from the parent CPU pool.
+To share CPU time with the parent and other sandboxes, call
+`builder.nitro_cpu_overcommit(true)` in Rust or
+`krun_vmm_builder_nitro_cpu_overcommit(builder, true)` in C before building.
+This works in both direct and confidential mode, including diskless guests.
+
+Build the EIF with bit 11 (`0x0800`) added to the flags above, giving
+`0x0a40` on x86_64 and `0x0a41` on aarch64. The builder rejects a mismatch
+in either direction. The backend requests the same bit at VM creation
+and requires driver support. CPU overcommit does not change the memory
+reservation. Configure additional sandbox slots on the parent as needed.
 
 ## Storage and lifecycle
 

@@ -26,6 +26,7 @@ const HIGH_RAM_BASE: usize = 0x4_0000_0000;
 // Bit zero selects aarch64 in the EIF, but means debug mode in the driver.
 const EIF_ARCH_FLAG: u16 = cfg!(target_arch = "aarch64") as u16;
 const PCIE_VIRTIO: u16 = (1 << 6) | (1 << 9);
+const CPU_OVERCOMMIT: u16 = 1 << 11;
 const HEADER: usize = 548;
 
 fn invalid(reason: &'static str) -> Error {
@@ -50,10 +51,14 @@ struct Plan {
     regions: Vec<Region>,
 }
 
+fn image_flags(image: &[u8]) -> u16 {
+    u16::from_be_bytes([image[6], image[7]])
+}
+
 fn validate_image(image: &[u8]) -> io::Result<()> {
     if image.len() < HEADER
         || &image[..6] != b".eif\0\x04"
-        || image[6..8] != (EIF_ARCH_FLAG | PCIE_VIRTIO).to_be_bytes()
+        || image_flags(image) & !CPU_OVERCOMMIT != EIF_ARCH_FLAG | PCIE_VIRTIO
     {
         return Err(invalid(
             "expected a v4 PCIe virtio EIF for the host architecture",

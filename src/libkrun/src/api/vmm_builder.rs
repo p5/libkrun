@@ -50,6 +50,12 @@ use never::Never;
 #[derive(Default)]
 pub struct VmmBuilder<'vmm> {
     vcpus: Option<u8>,
+    #[cfg(all(
+        feature = "aws-nitro-sandbox",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    nitro_cpu_overcommit: bool,
     ram_mib: Option<u32>,
     payload: Option<Payload>,
     device_manager: Option<Box<dyn DeviceManager<'vmm> + 'vmm>>,
@@ -81,6 +87,19 @@ impl<'vmm> VmmBuilder<'vmm> {
         }
         self.vcpus = Some(count);
         Ok(self)
+    }
+
+    /// Share the parent CPUs for a Nitro Sandbox. Dedicated CPUs are the default.
+    /// The EIF's CPU overcommit flag must match this setting.
+    #[cfg(all(
+        feature = "aws-nitro-sandbox",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[cfg_attr(feature = "ffi", ffier(returns_self))]
+    pub fn nitro_cpu_overcommit(&mut self, enabled: bool) -> &mut Self {
+        self.nitro_cpu_overcommit = enabled;
+        self
     }
 
     #[cfg_attr(feature = "ffi", ffier(returns_self))]
@@ -698,8 +717,20 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
                     ));
                 }
             }
-            let sandbox = image.build(vcpus_count, ram_mib, devices)?;
+            let sandbox = image.build(
+                vcpus_count,
+                ram_mib,
+                devices,
+                builder_cfg.nitro_cpu_overcommit,
+            )?;
             return Ok(Vmm::nitro(VmmInner::NitroSandbox(sandbox)));
+        }
+        if builder_cfg.nitro_cpu_overcommit {
+            return Err(ConfigurationError::conflicting(
+                "nitro_cpu_overcommit",
+                "payload",
+                "CPU overcommit requires a Nitro Sandbox EIF",
+            ));
         }
         if devices.is_some() {
             return Err(ConfigurationError::conflicting(

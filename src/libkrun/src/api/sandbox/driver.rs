@@ -11,7 +11,7 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use super::transport::{AddDevice, InfoEvent, Notification};
-use super::{MIB, Mode, PCIE_VIRTIO, Plan, invalid};
+use super::{CPU_OVERCOMMIT, MIB, Mode, PCIE_VIRTIO, Plan, image_flags, invalid};
 
 const ALIGN: usize = 2 * MIB;
 const DIRECT: u32 = 1 << 1;
@@ -289,9 +289,9 @@ pub(super) struct Machine {
 
 impl Machine {
     pub(super) fn prepare(driver: &impl Driver, plan: &Plan, image: &[u8]) -> io::Result<Self> {
-        let flags = u32::from(PCIE_VIRTIO);
+        let flags = u32::from(PCIE_VIRTIO | (image_flags(image) & CPU_OVERCOMMIT));
         if driver.supported()? & flags != flags {
-            return Err(invalid("driver lacks PCIe virtio support"));
+            return Err(invalid("driver lacks required Nitro Sandbox capabilities"));
         }
         let vm = driver.create(match plan.mode {
             Mode::Direct => flags | DIRECT,
@@ -407,6 +407,7 @@ pub(super) mod tests {
         stop_at_start: bool,
         offset: Option<u64>,
         confidential: bool,
+        cpu_overcommit: bool,
     }
     impl Recorder {
         pub(crate) fn new(mode: Mode) -> Self {
@@ -452,10 +453,12 @@ pub(super) mod tests {
     impl Driver for Recorder {
         fn supported(&self) -> io::Result<u32> {
             self.call(0x29)?;
-            Ok(PCIE_VIRTIO.into())
+            Ok(if self.cpu_overcommit { 0xa40 } else { 0x240 })
         }
         fn create(&self, flags: u32) -> io::Result<OwnedFd> {
-            assert_eq!(flags, if self.confidential { 0x240 } else { 0x242 });
+            let base = if self.confidential { 0x240 } else { 0x242 };
+            let shared = if self.cpu_overcommit { 0x800 } else { 0 };
+            assert_eq!(flags, base | shared);
             self.call(0x30)?;
             let (vm, peer) = UnixStream::pair()?;
             self.peer.replace(Some(peer));
@@ -575,6 +578,21 @@ pub(super) mod tests {
         .unwrap_err();
         assert_eq!(calls, 1);
         assert_eq!(error.raw_os_error(), Some(libc::EBUSY));
+    }
+
+    #[test]
+    fn overcommit_requires_driver_support_before_vm_creation() {
+        let mut image = fixture();
+        image[6] |= 0x08;
+        for mode in [Mode::Direct, Mode::Confidential] {
+            let plan = Plan::for_ram(1, 2, image.len(), mode).unwrap();
+            let mut driver = Recorder::new(mode);
+            assert!(Machine::prepare(&driver, &plan, &image).is_err());
+            assert_eq!(*driver.calls.borrow(), [0x29]);
+            driver.cpu_overcommit = true;
+            drop(Machine::prepare(&driver, &plan, &image).unwrap());
+            driver.assert_released();
+        }
     }
 
     #[test]

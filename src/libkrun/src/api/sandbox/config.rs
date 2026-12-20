@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::Path;
 
 pub(crate) use super::events::Timeouts;
-use super::{LOW_RAM_MAX_SIZE, Mode, Plan, validate_image};
+use super::{CPU_OVERCOMMIT, LOW_RAM_MAX_SIZE, Mode, Plan, image_flags, validate_image};
 use crate::api::{BlockDevice, ConfigurationError, error::PayloadError};
 
 pub(crate) struct SandboxImage {
@@ -44,7 +44,16 @@ impl SandboxImage {
         cpus: u8,
         ram: u32,
         devices: SandboxDevices,
+        cpu_overcommit: bool,
     ) -> Result<Sandbox, ConfigurationError> {
+        let image_overcommit = image_flags(&self.bytes) & CPU_OVERCOMMIT != 0;
+        if image_overcommit != cpu_overcommit {
+            return Err(ConfigurationError::conflicting(
+                "nitro_cpu_overcommit",
+                "payload",
+                "CPU overcommit must match the EIF flags",
+            ));
+        }
         for block in &devices.blocks {
             if let Some(size) = block.dmb_size_mib {
                 if self.mode == Mode::Direct {
@@ -147,8 +156,46 @@ mod tests {
             let PayloadKind::NitroSandbox(image) = payload.kind else {
                 unreachable!()
             };
-            let sandbox = image.build(1, 2, SandboxDevices::default()).unwrap();
+            let sandbox = image.build(1, 2, SandboxDevices::default(), false).unwrap();
             assert_eq!(sandbox.plan.mode, expected);
+        }
+    }
+
+    #[test]
+    fn cpu_overcommit_requires_matching_payload_and_opt_in() {
+        let build = |payload, enabled| {
+            let mut builder = VmmBuilder::new();
+            builder
+                .payload(payload)
+                .vcpus(1)
+                .unwrap()
+                .ram_mib(256)
+                .unwrap();
+            if enabled {
+                builder.nitro_cpu_overcommit(true);
+            }
+            builder.build()
+        };
+        let (_file, firmware) = file();
+        assert!(matches!(
+            build(Payload::load_firmware(&firmware, "").unwrap(), true),
+            Err(ConfigurationError::Conflicting(_))
+        ));
+
+        for shared in [false, true] {
+            let (mut file, path) = file();
+            let mut bytes = fixture();
+            if shared {
+                bytes[6] |= 0x08;
+            }
+            file.write_all(&bytes).unwrap();
+            for load in [Payload::load_eif, Payload::load_confidential_eif] {
+                assert!(build(load(&path).unwrap(), shared).is_ok());
+                assert!(matches!(
+                    build(load(&path).unwrap(), !shared),
+                    Err(ConfigurationError::Conflicting(_))
+                ));
+            }
         }
     }
 
