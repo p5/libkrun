@@ -122,6 +122,7 @@ env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$(pkg-config --variable=libdir libkru
 ## Further reading
 
 - [Building and installing libkrun](docs/building.md) covers platform prerequisites, device options and the AMD SEV and Intel TDX library variants.
+- [Nitro Sandboxes](docs/nitro-sandbox.md) covers building libkrun and booting an EIF on a supported EC2 parent.
 - [Workloads and boot strategies](docs/workloads.md) covers containers, UEFI, custom kernels, GPU acceleration, confidential VMs and AWS Nitro Enclaves.
 - [Guest initialization](docs/init.md) describes krun-init, OCI configuration and the [libkrun_init C API](include/libkrun_init.h).
 - [Bindings generation](docs/bindings-generation.md) explains how the Rust API, C headers and dynamically linked Rust clients fit together.

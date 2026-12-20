@@ -1,0 +1,135 @@
+# Nitro Sandbox backend
+
+The Nitro Sandbox backend supports Linux x86_64. It runs a prebuilt EIF in direct
+mode with dedicated CPUs, static memory on node zero, and optional block
+disks. **The parent can read and modify guest memory.** Direct
+mode does not provide attestation. This path is separate from the classic
+`aws-nitro` payload and its vsock-based application launcher.
+
+Use disposable test images on a sandbox-capable EC2 parent.
+Confidential mode, serial console capture, network devices, snapshots,
+pause/resume, live reset and hotplug are unsupported.
+
+## Parent driver
+
+The backend uses the Nitro Sandbox ioctls shipped with Amazon Linux 2023
+kernel 6.18.65-135.196. A classic Nitro Enclaves device alone is
+insufficient. The driver must support the PCIe and virtio flags reported
+by `NE_GET_SUPPORTED_FLAGS` and the `NE_CREATE_VM2` launch interface.
+An unsupported capability query or missing flags stop the launch before
+VM creation.
+
+## Choosing a feature
+
+Use `AWS_NITRO_SANDBOX=1` (Cargo feature `aws-nitro-sandbox`) to boot your own
+EIF with optional virtio-blk storage. This enables `blk` automatically.
+Use `AWS_NITRO=1` (Cargo features `aws-nitro,net`) for the classic
+Nitro Enclaves application launcher. Each payload has its own launch path.
+The sandbox backend needs no classic enclave launcher or guest agent.
+
+## Rust usage
+
+Enable the libkrun feature `aws-nitro-sandbox` or use `make debug AWS_NITRO_SANDBOX=1`
+for the workspace build. The new API is Rust-only. Run each sandbox in a
+dedicated worker process because `run_and_exit` exits the caller.
+
+```rust
+use std::path::Path;
+use krun::{BlockDevice, DeviceManager, DiskFormat, NitroSandboxDeviceManager, Payload, SyncMode, VmmBuilder};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut disk = BlockDevice::new("data", Path::new("data.raw"), DiskFormat::Raw)?;
+    disk.set_sync_mode(SyncMode::Full);
+    let mut devices = NitroSandboxDeviceManager::new();
+    devices.add(disk);
+    let payload = Payload::load_eif(Path::new("guest.eif"))?;
+    let mut builder = VmmBuilder::new();
+    builder.payload(payload).devices(devices).vcpus(2)?.ram_mib(1024)?;
+    builder.build()?.run_and_exit()?
+}
+```
+
+Use a trusted v4 x86_64 EIF with PCIe and general virtio capability bits, an
+EFI-bootable kernel, initramfs and its own command line. The loader checks
+image framing and bounds. It does not authenticate the image. Boot from
+the initramfs, which must have PCI and virtio-blk support to use the disk.
+
+The payload owns a copy of the EIF. The builder checks RAM fit, device types
+and incompatible options. Omit `.devices(...)` for a diskless boot. Call
+`devices.add(...)` for each disk. Each disk has its own single queue.
+The CPU pool must have enough dedicated cores for the selected vCPU count.
+
+## Storage and lifecycle
+
+Boot from an EIF and select the format of each attached disk with
+`BlockDevice::new`. The parent handles raw, QCOW2 and VMDK images through
+libkrun's standard block backend. The guest sees virtio-blk devices.
+For VMDK, use read-only flat extents. Sparse VMDK images are unsupported.
+Use trusted images and coordinate access to all files in each backing chain.
+For example, give each sandbox a separate writable QCOW2 overlay over an
+immutable base. The sandbox backend does not lock disk images.
+
+Standard block options apply, including direct I/O, parallel reads and sync
+mode. Direct I/O depends on the backing filesystem. The default sync mode
+honors flushes. `SyncMode::None` disables flush support and can lose data.
+Have guests sync and unmount disks before shutdown.
+
+The activation deadline covers all attached disks and defaults to 60 seconds
+after VM start. `set_activation_timeout_ms(0)` disables that deadline.
+Termination before all disks have negotiated is an error. Linux resets
+devices individually at poweroff. The backend stops each reset worker and
+allows the remaining disks to flush. `set_poweroff_timeout_ms` sets the grace
+period from the first reset, defaulting to five seconds. Zero rejects a reset
+immediately. Neither setting limits overall execution time.
+
+Startup failures return `StartError`. After launch, event loop failure exits
+the worker with status 1. Normal VM termination exits with status 0. The
+driver cannot report guest application success. Verify results through an
+application-specific receipt. See [host isolation](security-model.md).
+
+## Verification
+
+1. Run `tests/nitro-sandbox-offline.sh` with Rust and cached dependencies
+   for `libc` and `vm-memory`.
+   It compiles the source modules directly in a temporary package and runs
+   Clippy when installed. The recorder uses memory-backed files to check
+   mapping cleanup on failure. It also checks request order, image placement
+   at a nonzero offset and routing of driver-assigned interrupt vectors.
+   Other tests cover EIF bounds, the PCI hole, device records,
+   duplicate signals, reset and early termination. This excludes the builder
+   and actual libkrun device worker.
+2. With the full workspace dependencies available, run
+   `cargo test --offline -p libkrun --features aws-nitro-sandbox api::sandbox`
+   and `cargo test --offline -p krun-devices --features blk single_queue`.
+   The API tests cover payload validation, manager selection and disk formats.
+   The runtime test submits a write and flush to the same block worker,
+   then reattaches the disk read-only, checks write rejection and reads back
+   the original bytes. A simulated info page tests two devices by UID.
+3. On a supported parent, record the driver version, free slots, CPU pool
+   and reserved contiguous memory. Use Firecracker as a control with the
+   same EIF and hardware settings. Test diskless boot and shutdown first.
+   Next, have guest A write a fresh marker, fsync, unmount and power off.
+   Have guest B verify it after reattaching the disk. Check a fresh disk as
+   a negative control. Compare resource counters after repeated launches,
+   startup failures and forced stops. Treat an exit code alone as inconclusive.
+
+## Firecracker reference
+
+The reference checkout is Firecracker at
+`102366d22f68a2005a5b48159d8199935070743f` (Apache-2.0). The source paths
+below are relative to its `src/vmm/src` directory. Firecracker is a design
+and ABI reference. The backend runs inside libkrun and has no Firecracker
+runtime dependency.
+
+| Firecracker source | libkrun implementation under `src/libkrun/src/api/sandbox` |
+| --- | --- |
+| `nitro_enclave/ne_ioctl.rs`, `enclave_builder.rs` in the same directory | `driver.rs` uses the same driver requests, mode flags and launch sequence. |
+| `nitro_enclave/eif.rs`, `nitro_enclave/enclave_vm.rs` | `mod.rs` checks prebuilt section boundaries and splits low and high RAM at the PCI hole. |
+| `nitro_enclave/info_page.rs` | `transport.rs` uses volatile reads for the header, directory entries and matching device record. |
+| `devices/virtio/transport/nitro_enclave.rs` | `transport.rs` registers kick, call and info events. `events.rs` waits for DRIVER_OK and handles shutdown resets. |
+| `device_manager/nitro_enclave.rs` | `runtime.rs` hands queue zero to libkrun's existing block worker and stops it before releasing RAM. |
+
+The API currently lives in libkrun itself to keep the first experiment
+independent of the classic enclave crate. A future multi-queue transport
+needs queue-specific interrupt routing. Confidential mode additionally
+requires dedicated device buffers and a compatible guest kernel.

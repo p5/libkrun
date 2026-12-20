@@ -64,6 +64,22 @@ They do not authenticate local host clients.
 
 ---
 
+## Nitro Sandboxes in direct mode
+
+The parent can read and modify guest RAM. Direct mode provides no attestation.
+Authenticate EIFs independently and select disk paths from trusted host
+configuration. A writable disk grants the guest permission to change its
+contents. Prefer read-only base disks and isolate each guest's writable files.
+
+Use a dedicated worker identity with access to the Nitro device and only the
+required files. Provision CPU and memory pools separately from the worker.
+Disk metadata can reference additional host files. Only attach trusted images
+and prevent concurrent writers to the same files.
+Limit CPU, memory, threads and disk usage, and supervise the worker lifetime.
+The library does not install a jailer or drop privileges.
+
+---
+
 ## Getting in contact
 
 If you think you've identified a security issue in the project, please DO NOT report the issue publicly via the GitHub issue tracker or Matrix. Instead, send an email with as many details as possible to `libkrun-security@redhat.com`. This is a private mailing list for the core maintainers.

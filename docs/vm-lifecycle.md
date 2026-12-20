@@ -48,6 +48,7 @@ The `Payload` specifies what kernel or firmware image the VM boots into:
 - **`Payload::load_krunfw()`** (C API: `krun_payload_load_krunfw`): Boots using the kernel bundled via `libkrunfw`.
 - **`Payload::load_external(kernel_path, format, initrd_path, cmdline)`** (C API: `krun_payload_load_external`): Boots a kernel from a host path. `format` is a `KernelFormat` and `initrd_path` is an `Option<&Path>`.
 - **`Payload::load_firmware(path, cmdline)`** (C API: `krun_payload_load_firmware`): Boots UEFI firmware (e.g. OVMF / EDK2).
+- **`Payload::load_eif(path)`** boots a [Nitro Sandbox](nitro-sandbox.md) in direct mode.
 - **`Payload::nitro_enclave(...)`**: Boots an AWS Nitro Enclave image.
 
 ## 2. Guest Init & Filesystem Overlay
@@ -127,12 +128,16 @@ The caller must ensure its guest kernel supports virtio-rtc before enabling it.
 
 Building the `VmmBuilder` produces a `Vmm` instance:
 
-- **Foreground Execution**. Building a microVM starts its vCPUs.
+- **Foreground Execution**. Building a conventional microVM starts its vCPUs. Both Nitro backends defer launch until `run_and_exit()`.
   Run the event loop with `vmm.run_and_exit()` in Rust or `krun_vmm_run_and_exit(vmm, &err)` in C.
-  Guest shutdown exits the host process with the guest's exit status.
+  Guest shutdown normally exits the host process with the guest's exit status.
+  The classic Nitro launcher obtains the application status through its guest agent.
+  A direct-mode [Nitro Sandbox](nitro-sandbox.md) reports VM termination only.
+  Its worker exits with 0 for normal termination and 1 for event loop errors.
   A fatal event loop error runs the VM's exit observers and exits the host process with status 1, even if the guest already reported an exit status.
   `vmm.run_and_exit()` returns a `StartError` only if the VM fails to start, for example when launching a Nitro enclave.
 - **Background Control**. Call `vmm.handle()` (`krun_vmm_handle` in C) on the built `Vmm` before `vmm.run_and_exit()` consumes it, then move the `VmmHandle` to another thread.
+  Neither Nitro backend provides a control handle.
   Pause and resume are supported on macOS and Linux, except for SEV and TDX guests and with a split irqchip, where they return `VmControlError::Unsupported`.
   A successful call queues the request for asynchronous processing, and the VMM logs any execution failures.
   Requests return `VmControlError::Disconnected` after the VMM is dropped or its event loop fails.

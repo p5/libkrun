@@ -41,6 +41,7 @@ TSI version from an arbitrary kernel image.
 
 ### Optional Build Features
 
+- `AWS_NITRO_SANDBOX=1` enables [Nitro Sandboxes](nitro-sandbox.md) and includes `BLK=1`. Use `AWS_NITRO=1` for the classic Nitro Enclaves launcher.
 - `BLK=1`: Enables virtio-block support (`BlockDevice`).
 - `NET=1`: Enables virtio-net support (`NetDevice`).
 - `GPU=1` enables virtio-gpu with Rutabaga2D and CrossDomain.
