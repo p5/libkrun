@@ -657,11 +657,11 @@ pub(super) mod tests {
             register(
                 &driver,
                 &machine.vm,
+                2,
                 1 << 32,
                 &[],
                 Events {
-                    kick: 10,
-                    call: 11,
+                    queues: &[(10, 11)],
                     info: 12,
                 },
                 Some(buffer),
@@ -696,13 +696,12 @@ pub(super) mod tests {
         let driver = Recorder::default();
         let machine = Machine::prepare(&driver, &plan, &image).unwrap();
         let events = || Events {
-            kick: 10,
-            call: 11,
+            queues: &[(10, 11)],
             info: 12,
         };
-        assert!(register(&driver, &machine.vm, 1 << 32, &[0; 257], events(), None).is_err());
+        assert!(register(&driver, &machine.vm, 2, 1 << 32, &[0; 257], events(), None).is_err());
         assert_eq!(
-            register(&driver, &machine.vm, 1 << 32, &[0; 57], events(), None).unwrap(),
+            register(&driver, &machine.vm, 2, 1 << 32, &[0; 57], events(), None).unwrap(),
             42
         );
         machine.start(&driver).unwrap();
@@ -712,7 +711,7 @@ pub(super) mod tests {
                 ..Default::default()
             };
             let vm = Machine::prepare(&bad, &plan, &image).unwrap();
-            assert!(register(&bad, &vm.vm, 1 << 32, &[0; 57], events(), None).is_err());
+            assert!(register(&bad, &vm.vm, 2, 1 << 32, &[0; 57], events(), None).is_err());
             drop(vm);
             bad.assert_released();
         }
@@ -732,7 +731,7 @@ pub(super) mod tests {
             fn event(&self) -> RawFd {
                 -1
             }
-            fn negotiation(&self) -> (u64, u64, u16) {
+            fn negotiation(&self) -> (u64, u64, &[u16]) {
                 unreachable!()
             }
             fn activate(&mut self, _: &Ready) -> io::Result<()> {

@@ -183,7 +183,7 @@ On failure, inspect the error and release it with `krun_error_destroy`.
    and actual libkrun device worker.
 2. With the full workspace dependencies available, run
    `cargo test --offline -p libkrun --features aws-nitro-sandbox api::sandbox`
-   and `cargo test --offline -p krun-devices --features blk single_queue`.
+   and `cargo test --offline -p krun-devices --features blk queue_events`.
    The API tests cover payload validation, manager selection and disk formats.
    The runtime test submits a write and flush to the same block worker,
    then reattaches the disk read-only, checks write rejection and reads back
@@ -215,4 +215,4 @@ runtime dependency.
 | `nitro_enclave/eif.rs`, `nitro_enclave/enclave_vm.rs` | `mod.rs` checks prebuilt section boundaries and splits low and high RAM at the PCI hole. |
 | `nitro_enclave/info_page.rs` | `transport.rs` uses volatile reads for the header, directory entries and matching device record. |
 | `devices/virtio/transport/nitro_enclave.rs` | `transport.rs` registers kick, call and info events. `events.rs` waits for DRIVER_OK and handles shutdown resets. |
-| `device_manager/nitro_enclave.rs` | `runtime.rs` hands queue zero to libkrun's existing block worker and stops it before releasing RAM. |
+| `device_manager/nitro_enclave.rs` | `runtime.rs` registers separate kick and completion events for each queue and stops device workers before releasing RAM. |

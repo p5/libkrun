@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Single-queue block transport for the Nitro PCIe device ABI.
+//! Virtio transport for the Nitro PCIe device ABI.
 
 use std::io;
 use std::mem::offset_of;
@@ -11,7 +11,6 @@ use vm_memory::{ByteValued, Bytes, VolatileSlice};
 use super::driver::{Command, Driver, Mapping};
 use super::{Plan, invalid};
 
-const BLOCK: u32 = 2;
 const MAX_QUEUES: usize = 64;
 const CONFIG_SIZE: usize = 256;
 const VERSION_1: u64 = 1 << 32;
@@ -97,26 +96,29 @@ const _: () = {
     assert!(offset_of!(AddDevice, vectors) == 360);
 };
 
-pub(super) struct Events {
-    pub kick: RawFd,
-    pub call: RawFd,
+pub(super) struct Events<'a> {
+    pub queues: &'a [(RawFd, RawFd)],
     pub info: RawFd,
 }
 
 pub(super) fn register(
     driver: &impl Driver,
     vm: &OwnedFd,
+    kind: u32,
     features: u64,
     config: &[u8],
-    events: Events,
+    events: Events<'_>,
     buffer: Option<&Mapping>,
 ) -> io::Result<u64> {
-    if config.len() > CONFIG_SIZE || features & VERSION_1 == 0 {
-        return Err(invalid("unsupported Nitro block configuration"));
+    if !(1..=MAX_QUEUES).contains(&events.queues.len())
+        || config.len() > CONFIG_SIZE
+        || features & VERSION_1 == 0
+    {
+        return Err(invalid("unsupported Nitro device configuration"));
     }
     let mut request = AddDevice {
-        kind: BLOCK,
-        queues: 1,
+        kind,
+        queues: events.queues.len() as u32,
         config_len: config.len() as u32,
         info_vector: 0,
         reserved: 0,
@@ -145,25 +147,26 @@ pub(super) fn register(
     request.features[..8].copy_from_slice(&offered.to_le_bytes());
     driver.configure(vm, Command::AddDevice(&mut request))?;
     let uid = request.uid;
-    let vector = request.vectors[0];
-    driver.configure(
-        vm,
-        Command::SetKick(&mut Notification {
-            uid,
-            fd: events.kick,
-            vector: vector.msix_entry,
-            reserved: 0,
-        }),
-    )?;
-    driver.configure(
-        vm,
-        Command::SetCall(&mut Notification {
-            uid,
-            fd: events.call,
-            vector: vector.doorbell,
-            reserved: 0,
-        }),
-    )?;
+    for (&(kick, call), vector) in events.queues.iter().zip(request.vectors) {
+        driver.configure(
+            vm,
+            Command::SetKick(&mut Notification {
+                uid,
+                fd: kick,
+                vector: vector.msix_entry,
+                reserved: 0,
+            }),
+        )?;
+        driver.configure(
+            vm,
+            Command::SetCall(&mut Notification {
+                uid,
+                fd: call,
+                vector: vector.doorbell,
+                reserved: 0,
+            }),
+        )?;
+    }
     driver.configure(
         vm,
         Command::SetInfoEvent(&mut InfoEvent {
@@ -179,6 +182,11 @@ pub(super) fn register(
 pub(super) struct Ready {
     pub reset: u64,
     pub features: u64,
+    pub queues: Vec<QueueLayout>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct QueueLayout {
     pub size: u16,
     pub desc: u64,
     pub avail: u64,
@@ -301,7 +309,7 @@ pub(super) fn ready(
     page: VolatileSlice<'_>,
     uid: u64,
     offered: u64,
-    max_size: u16,
+    sizes: &[u16],
     plan: &Plan,
     buffer_len: Option<usize>,
 ) -> io::Result<Option<Ready>> {
@@ -310,7 +318,7 @@ pub(super) fn ready(
     };
     let status = record.status;
     if status & NEEDS_RESET_OR_FAILED != 0 {
-        return Err(invalid("block device failed or needs reset"));
+        return Err(invalid("device failed or needs reset"));
     }
     if status & DRIVER_OK == 0 {
         return Ok(None);
@@ -322,49 +330,59 @@ pub(super) fn ready(
         let required = IOMMU_PLATFORM | VIRTIO_F_DMB;
         if features & required != required {
             return Err(invalid(
-                "confidential block requires VIRTIO_F_IOMMU_PLATFORM and VIRTIO_F_DMB",
+                "confidential device requires VIRTIO_F_IOMMU_PLATFORM and VIRTIO_F_DMB",
             ));
         }
         features &= !required;
     }
-    let queue = record.queues[0];
     if status & READY_STATUS != READY_STATUS
         || features & !offered != 0
         || features & VERSION_1 == 0
         || record.driver_features_ext != [0; 56]
-        || record.queue_count != 1
-        || queue.enabled != 1
+        || usize::from(record.queue_count) != sizes.len()
+        || sizes.is_empty()
+        || sizes.len() > MAX_QUEUES
     {
-        return Err(invalid("invalid block negotiation"));
+        return Err(invalid("invalid virtio negotiation"));
     }
-    let size = queue.size;
-    if !size.is_power_of_two() || size > max_size {
-        return Err(invalid("invalid queue size"));
-    }
-    let n = u64::from(size);
-    let ring = |start: u64, align: u64, len: u64| {
-        let end = start
-            .checked_add(len)
-            .ok_or_else(|| invalid("queue address overflow"))?;
-        let in_bounds = match buffer_len {
-            Some(size) => end <= size as u64,
-            None => plan
-                .regions
-                .iter()
-                .any(|r| start >= r.base as u64 && end <= (r.base + r.len) as u64),
-        };
-        if !start.is_multiple_of(align) || !in_bounds {
-            return Err(invalid("queue outside device DMA memory or misaligned"));
-        }
-        Ok(start)
-    };
+    let queues = record
+        .queues
+        .iter()
+        .zip(sizes)
+        .map(|(queue, &max_size)| {
+            let size = queue.size;
+            if queue.enabled != 1 || !size.is_power_of_two() || size > max_size {
+                return Err(invalid("invalid queue size"));
+            }
+            let n = u64::from(size);
+            let ring = |start: u64, align: u64, len: u64| {
+                let end = start
+                    .checked_add(len)
+                    .ok_or_else(|| invalid("queue address overflow"))?;
+                let in_bounds = match buffer_len {
+                    Some(size) => end <= size as u64,
+                    None => plan
+                        .regions
+                        .iter()
+                        .any(|r| start >= r.base as u64 && end <= (r.base + r.len) as u64),
+                };
+                if !start.is_multiple_of(align) || !in_bounds {
+                    return Err(invalid("queue outside device DMA memory or misaligned"));
+                }
+                Ok(start)
+            };
+            Ok(QueueLayout {
+                size,
+                desc: ring(queue.desc, 16, 16 * n)?,
+                avail: ring(queue.avail, 2, 6 + 2 * n)?,
+                used: ring(queue.used, 4, 6 + 8 * n)?,
+            })
+        })
+        .collect::<io::Result<_>>()?;
     Ok(Some(Ready {
         reset: record.reset,
         features,
-        size,
-        desc: ring(queue.desc, 16, 16 * n)?,
-        avail: ring(queue.avail, 2, 6 + 2 * n)?,
-        used: ring(queue.used, 4, 6 + 8 * n)?,
+        queues,
     }))
 }
 
@@ -410,7 +428,8 @@ mod tests {
     #[test]
     fn confidential_queue_requires_buffer_dma_and_fits_one_buffer() {
         let plan = Plan::for_ram(1, 64, 0, Mode::Confidential).unwrap();
-        let parse = |page: &mut [u8]| ready(page.into(), 42, VERSION_1, 256, &plan, Some(2 * MIB));
+        let parse =
+            |page: &mut [u8]| ready(page.into(), 42, VERSION_1, &[256], &plan, Some(2 * MIB));
         let mut page = block_mirror();
         let m = 384;
         for (field, value) in [(18, 1), (20, 15), (24, 8), (28, 1)] {
@@ -433,7 +452,7 @@ mod tests {
                 page.as_mut_slice().into(),
                 42,
                 VERSION_1,
-                256,
+                &[256],
                 &direct,
                 None
             )
@@ -447,9 +466,35 @@ mod tests {
     }
 
     #[test]
+    fn validates_every_queue_against_its_own_limit() {
+        let plan = Plan::new(1, 64, &fixture()).unwrap();
+        let mut page = block_mirror();
+        let parse = |page: &mut [u8]| ready(page.into(), 42, VERSION_1, &[8, 16, 32], &plan, None);
+        page[384 + 18] = 3;
+        page[384 + 20] = 15;
+        page[384 + 2084] = 1;
+        for i in 0..3 {
+            let pos = 384 + 24 + i * 32;
+            page[pos] = 8 << i;
+            page[pos + 4] = 1;
+            for (field, offset) in [(8, 0), (16, 1024), (24, 2048)] {
+                let addr = (plan.regions[0].base + i * 4096 + offset) as u64;
+                page[pos + field..pos + field + 8].copy_from_slice(&addr.to_le_bytes());
+            }
+        }
+        let result = parse(&mut page).unwrap().unwrap();
+        assert_eq!(result.queues[2].size, 32);
+        for (offset, value) in [(18, 2), (56, 32), (92, 0), (96, 1)] {
+            let mut bad = page.clone();
+            bad[384 + offset] = value;
+            assert!(parse(&mut bad).is_err());
+        }
+    }
+
+    #[test]
     fn decodes_single_queue_and_rejects_invalid_records() {
         let plan = Plan::new(2, 3072, &fixture()).unwrap();
-        let parse = |page: &mut [u8]| ready(page.into(), 42, VERSION_1, 256, &plan, None);
+        let parse = |page: &mut [u8]| ready(page.into(), 42, VERSION_1, &[256], &plan, None);
         let mut page = block_mirror();
         assert_eq!(parse(&mut page).unwrap(), None);
         let m = 384;
@@ -461,7 +506,7 @@ mod tests {
         for (field, addr) in [(32, low + 4096), (40, low + 8192), (48, high)] {
             page[m + field..m + field + 8].copy_from_slice(&addr.to_le_bytes());
         }
-        let q = parse(&mut page).unwrap().unwrap();
+        let q = &parse(&mut page).unwrap().unwrap().queues[0];
         assert_eq!(
             (q.size, q.desc, q.avail, q.used),
             (8, low + 4096, low + 8192, high)

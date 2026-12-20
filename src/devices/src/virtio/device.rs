@@ -68,6 +68,9 @@ pub(crate) enum InterruptType {
 
 pub(crate) trait InterruptHandler: Send + Sync {
     fn try_signal(&self, interrupt: InterruptType) -> Result<(), crate::Error>;
+    fn try_signal_queue(&self, _index: usize) -> Result<(), crate::Error> {
+        self.try_signal(InterruptType::UsedQueue)
+    }
 }
 
 #[derive(Clone)]
@@ -79,7 +82,11 @@ impl InterruptTransport {
     }
 
     pub fn try_signal_used_queue(&self) -> Result<(), crate::Error> {
-        self.0.try_signal(InterruptType::UsedQueue)
+        self.try_signal_queue(0)
+    }
+
+    pub fn try_signal_queue(&self, index: usize) -> Result<(), crate::Error> {
+        self.0.try_signal_queue(index)
     }
 
     pub fn try_signal_config_change(&self) -> Result<(), crate::Error> {
@@ -498,36 +505,45 @@ impl std::fmt::Debug for dyn VirtioDevice {
 }
 
 #[cfg(all(target_os = "linux", feature = "blk"))]
-mod single_queue {
+mod queue_events {
     use super::{InterruptHandler, InterruptTransport, InterruptType};
     use crate::Error;
     use std::sync::Arc;
     use utils::eventfd::EventFd;
 
-    struct QueueInterrupt(Arc<EventFd>);
+    struct QueueInterrupt(Vec<Arc<EventFd>>);
 
     impl InterruptHandler for QueueInterrupt {
+        fn try_signal_queue(&self, index: usize) -> Result<(), Error> {
+            self.0
+                .get(index)
+                .ok_or(Error::SpuriousEvent)?
+                .write(1)
+                .map_err(Error::FailedSignalingUsedQueue)
+        }
         fn try_signal(&self, interrupt: InterruptType) -> Result<(), Error> {
             match interrupt {
-                InterruptType::UsedQueue => {
-                    self.0.write(1).map_err(Error::FailedSignalingUsedQueue)
-                }
+                InterruptType::UsedQueue => self.try_signal_queue(0),
                 InterruptType::ConfigChange => Err(Error::SpuriousEvent),
             }
         }
     }
 
     impl InterruptTransport {
-        /// For a fixed configuration with exactly one completion vector.
-        pub fn single_queue(call: Arc<EventFd>) -> Self {
-            Self::from_handler(Arc::new(QueueInterrupt(call)))
+        /// One completion vector per queue, with fixed device configuration.
+        pub fn queue_events(calls: Vec<Arc<EventFd>>) -> Self {
+            Self::from_handler(Arc::new(QueueInterrupt(calls)))
         }
     }
 
     #[test]
     fn only_completions_ring_the_doorbell() {
         let event = Arc::new(EventFd::new(libc::EFD_NONBLOCK).unwrap());
-        let interrupt = InterruptTransport::single_queue(event.clone());
+        let other = Arc::new(EventFd::new(libc::EFD_NONBLOCK).unwrap());
+        let interrupt = InterruptTransport::queue_events(vec![event.clone(), other.clone()]);
+        interrupt.try_signal_queue(1).unwrap();
+        assert_eq!(other.read().unwrap(), 1);
+        assert!(interrupt.try_signal_queue(2).is_err());
         assert!(interrupt.try_signal_config_change().is_err());
         assert!(event.read().is_err());
         interrupt.try_signal_used_queue().unwrap();

@@ -17,7 +17,7 @@ pub(super) trait Workspace {
     fn buffer_len(&self) -> Option<usize> {
         None
     }
-    fn negotiation(&self) -> (u64, u64, u16);
+    fn negotiation(&self) -> (u64, u64, &[u16]);
     fn activate(&mut self, queue: &Ready) -> io::Result<()>;
     fn drain(&self) -> io::Result<()>;
 }
@@ -29,22 +29,22 @@ enum Transition {
 }
 
 fn update(
-    disk: &mut impl Workspace,
+    device: &mut impl Workspace,
     active: &mut Option<Ready>,
     plan: &Plan,
     page: VolatileSlice<'_>,
 ) -> io::Result<Transition> {
-    let (uid, offered, max) = disk.negotiation();
-    let next = ready(page, uid, offered, max, plan, disk.buffer_len())?;
+    let (uid, offered, max) = device.negotiation();
+    let next = ready(page, uid, offered, max, plan, device.buffer_len())?;
     if active.is_some() {
         if next.is_none() {
             return Ok(Transition::Reset);
         }
         if *active != next {
-            return Err(invalid("Nitro block reset is unsupported"));
+            return Err(invalid("Nitro device reset is unsupported"));
         }
     } else if let Some(queue) = next {
-        disk.activate(&queue)?;
+        device.activate(&queue)?;
         *active = Some(queue);
     }
     Ok(Transition::Continue)
@@ -70,9 +70,9 @@ pub(super) fn run(
     devices: Vec<impl Workspace>,
     timeouts: Timeouts,
 ) -> io::Result<()> {
-    let mut disks: Vec<_> = devices.into_iter().map(|disk| (disk, None)).collect();
+    let mut devices: Vec<_> = devices.into_iter().map(|device| (device, None)).collect();
     let mut fds: Vec<_> = std::iter::once(machine.vm.as_raw_fd())
-        .chain(disks.iter().map(|(disk, _)| disk.event()))
+        .chain(devices.iter().map(|(device, _)| device.event()))
         .map(|fd| libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -84,11 +84,11 @@ pub(super) fn run(
     // Machine owns the read-only mapping for the loop. The hypervisor can update it independently.
     let page = unsafe { VolatileSlice::new(machine.info.addr, machine.info.len) };
     loop {
-        let waiting = disks.iter().any(|(_, active)| active.is_none());
+        let waiting = devices.iter().any(|(_, active)| active.is_none());
         let now = Instant::now();
         let activation_deadline = activation.filter(|_| waiting);
         if poweroff.is_some_and(|deadline| now >= deadline) {
-            return Err(invalid("Nitro block reset is unsupported"));
+            return Err(invalid("Nitro device reset is unsupported"));
         }
         // Retry unpublished records even if the notification preceded the mirror update.
         let retry = waiting.then(|| now + Duration::from_millis(100));
@@ -111,7 +111,7 @@ pub(super) fn run(
         if activation_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(Error::new(
                 ErrorKind::TimedOut,
-                "waiting for virtio-blk DRIVER_OK",
+                "waiting for virtio DRIVER_OK",
             ));
         }
         if fds
@@ -123,21 +123,21 @@ pub(super) fn run(
         }
         if fds[0].revents != 0 {
             return if waiting {
-                Err(Error::other("sandbox stopped before block activation"))
+                Err(Error::other("sandbox stopped before device activation"))
             } else {
                 Ok(())
             };
         }
-        for i in (0..disks.len()).rev() {
-            let (device, active) = &mut disks[i];
+        for i in (0..devices.len()).rev() {
+            let (device, active) = &mut devices[i];
             if fds[i + 1].revents != 0 {
                 device.drain()?;
             } else if active.is_some() {
                 continue;
             }
             if update(device, active, plan, page)? == Transition::Reset {
-                // Linux resets devices individually at poweroff. Other disks may still need to flush.
-                disks.swap_remove(i);
+                // Linux resets devices individually at poweroff. Other devices may still need to flush.
+                devices.swap_remove(i);
                 fds.swap_remove(i + 1);
                 poweroff.get_or_insert_with(|| Instant::now() + timeouts.poweroff);
             }
@@ -155,8 +155,8 @@ mod tests {
         fn event(&self) -> RawFd {
             -1
         }
-        fn negotiation(&self) -> (u64, u64, u16) {
-            (0, 1 << 32, 256)
+        fn negotiation(&self) -> (u64, u64, &[u16]) {
+            (0, 1 << 32, &[256])
         }
         fn activate(&mut self, _: &Ready) -> io::Result<()> {
             self.0 += 1;
@@ -169,11 +169,11 @@ mod tests {
     #[test]
     fn delayed_duplicate_and_reset() {
         let plan = Plan::new(2, 2, &fixture()).unwrap();
-        let mut disk = Disk::default();
+        let mut device = Disk::default();
         let mut active = None;
         let mut page = vec![0; 4096];
-        update(&mut disk, &mut active, &plan, page.as_mut_slice().into()).unwrap();
-        assert_eq!(disk.0, 0);
+        update(&mut device, &mut active, &plan, page.as_mut_slice().into()).unwrap();
+        assert_eq!(device.0, 0);
         page[..4].copy_from_slice(b"NICS");
         page[8] = 1;
         page[16] = 2;
@@ -188,16 +188,16 @@ mod tests {
             page[pos..pos + 8].copy_from_slice(&(base + offset).to_le_bytes());
         }
         for _ in 0..2 {
-            update(&mut disk, &mut active, &plan, page.as_mut_slice().into()).unwrap();
+            update(&mut device, &mut active, &plan, page.as_mut_slice().into()).unwrap();
         }
-        assert_eq!(disk.0, 1);
+        assert_eq!(device.0, 1);
         page[384 + 20] = 0;
         assert_eq!(
-            update(&mut disk, &mut active, &plan, page.as_mut_slice().into()).unwrap(),
+            update(&mut device, &mut active, &plan, page.as_mut_slice().into()).unwrap(),
             Transition::Reset
         );
         page[384 + 20] = 15;
         page[256] = 1;
-        assert!(update(&mut disk, &mut active, &plan, page.as_mut_slice().into()).is_err());
+        assert!(update(&mut device, &mut active, &plan, page.as_mut_slice().into()).is_err());
     }
 }

@@ -2,9 +2,9 @@
 
 use std::io::{self, Error};
 use std::os::fd::{AsRawFd, RawFd};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use devices::virtio::{Block, DeviceQueue, InterruptTransport, Queue, VirtioDevice};
+use devices::virtio::{DeviceQueue, InterruptTransport, Queue, VirtioDevice};
 use utils::eventfd::{EFD_NONBLOCK, EventFd};
 use vm_memory::{GuestAddress, GuestMemoryMmap, GuestRegionMmap, mmap::MmapRegion};
 
@@ -16,7 +16,6 @@ use super::{
     invalid,
     transport::{self, Events, Ready},
 };
-use crate::api::BlockDevice;
 
 impl Sandbox {
     pub(crate) fn run(self) -> io::Result<i32> {
@@ -35,7 +34,15 @@ impl Sandbox {
             .blocks
             .into_iter()
             .enumerate()
-            .map(|(index, entry)| Disk::attach(entry.device, &machine, &self.plan, driver, index))
+            .map(|(index, entry)| {
+                Attached::attach(
+                    Arc::new(Mutex::new(entry.device.into_block()?)),
+                    &machine,
+                    &self.plan,
+                    driver,
+                    index,
+                )
+            })
             .collect::<io::Result<Vec<_>>>()?;
         machine.start(driver)?;
         if let Err(error) = events::run(&machine, &self.plan, disks, self.devices.timeouts) {
@@ -46,66 +53,75 @@ impl Sandbox {
     }
 }
 
-struct Disk<'a> {
-    block: Block,
+struct Attached<'a> {
+    backend: Arc<Mutex<dyn VirtioDevice>>,
+    sizes: Vec<u16>,
+    features: u64,
     dma: Dma<'a>,
     plan: &'a Plan,
-    kick: Arc<EventFd>,
-    call: Arc<EventFd>,
+    kicks: Vec<Arc<EventFd>>,
+    calls: Vec<Arc<EventFd>>,
     info: EventFd,
     uid: u64,
 }
 
-impl<'a> Disk<'a> {
+impl<'a> Attached<'a> {
     fn attach(
-        config: BlockDevice,
+        backend: Arc<Mutex<dyn VirtioDevice>>,
         machine: &'a Machine,
         plan: &'a Plan,
         driver: &impl Driver,
         index: usize,
     ) -> io::Result<Self> {
-        let block = config.into_block()?;
-        if block.queue_config().len() != 1 {
-            return Err(invalid("expected one block queue"));
-        }
-        let kick = Arc::new(EventFd::new(EFD_NONBLOCK)?);
-        let call = Arc::new(EventFd::new(EFD_NONBLOCK)?);
+        let device = backend.lock().unwrap();
+        let sizes: Vec<_> = device.queue_config().iter().map(|q| q.size).collect();
+        let features = device.avail_features();
+        let eventfds = || {
+            sizes
+                .iter()
+                .map(|_| EventFd::new(EFD_NONBLOCK).map(Arc::new))
+                .collect::<io::Result<Vec<_>>>()
+        };
+        let kicks = eventfds()?;
+        let calls = eventfds()?;
         let info = EventFd::new(EFD_NONBLOCK)?;
-        let mut bytes = vec![
-            0;
-            block
-                .config_len()
-                .ok_or_else(|| invalid("missing block configuration"))?
-                as usize
-        ];
-        block.read_config(0, &mut bytes);
+        let mut bytes = vec![0; device.config_len().unwrap_or_default() as usize];
+        device.read_config(0, &mut bytes);
+        let queues: Vec<_> = kicks
+            .iter()
+            .zip(&calls)
+            .map(|(kick, call)| (kick.as_raw_fd(), call.as_raw_fd()))
+            .collect();
         let events = Events {
-            kick: kick.as_raw_fd(),
-            call: call.as_raw_fd(),
+            queues: &queues,
             info: info.as_raw_fd(),
         };
         let dma = machine.dma(index);
         let uid = transport::register(
             driver,
             &machine.vm,
-            block.avail_features(),
+            device.device_type(),
+            features,
             &bytes,
             events,
             dma.buffer(),
         )?;
+        drop(device);
         Ok(Self {
-            block,
+            backend,
+            sizes,
+            features,
             dma,
             plan,
-            kick,
-            call,
+            kicks,
+            calls,
             info,
             uid,
         })
     }
 }
 
-impl Workspace for Disk<'_> {
+impl Workspace for Attached<'_> {
     fn event(&self) -> RawFd {
         self.info.as_raw_fd()
     }
@@ -115,18 +131,14 @@ impl Workspace for Disk<'_> {
     fn drain(&self) -> io::Result<()> {
         self.info.read().map(|_| ())
     }
-    fn negotiation(&self) -> (u64, u64, u16) {
-        (
-            self.uid,
-            self.block.avail_features(),
-            self.block.queue_config()[0].size,
-        )
+    fn negotiation(&self) -> (u64, u64, &[u16]) {
+        (self.uid, self.features, &self.sizes)
     }
     fn activate(&mut self, ready: &Ready) -> io::Result<()> {
         let mut regions = Vec::new();
         let mut map = |ram: &Mapping, base| -> io::Result<()> {
-            // build_raw borrows the driver's mapping. Disk::drop joins the only
-            // consumer before Machine can unmap it. Never expose this memory.
+            // build_raw borrows the driver's mapping. Attached::drop must stop all
+            // consumers before Machine can unmap it.
             let mapping = unsafe {
                 MmapRegion::build_raw(
                     ram.addr,
@@ -152,33 +164,40 @@ impl Workspace for Disk<'_> {
         }
         let memory = GuestMemoryMmap::from_regions(regions)
             .map_err(|e| Error::other(format!("guest memory: {e:?}")))?;
-        let mut q = Queue::new(self.negotiation().2);
-        q.size = ready.size;
-        q.ready = true;
-        q.desc_table = GuestAddress(ready.desc);
-        q.avail_ring = GuestAddress(ready.avail);
-        q.used_ring = GuestAddress(ready.used);
-        if !q.is_valid(&memory) {
-            return Err(invalid("invalid block queue"));
+        let mut queues = Vec::with_capacity(self.sizes.len());
+        for ((layout, &size), kick) in ready.queues.iter().zip(&self.sizes).zip(&self.kicks) {
+            let mut q = Queue::new(size);
+            q.size = layout.size;
+            q.ready = true;
+            q.desc_table = GuestAddress(layout.desc);
+            q.avail_ring = GuestAddress(layout.avail);
+            q.used_ring = GuestAddress(layout.used);
+            if !q.is_valid(&memory) {
+                return Err(invalid("invalid virtqueue"));
+            }
+            const EVENT_IDX: u64 = 1 << 29;
+            q.set_event_idx(ready.features & EVENT_IDX != 0);
+            queues.push(DeviceQueue::new(q, kick.clone()));
         }
-        const EVENT_IDX: u64 = 1 << 29;
-        q.set_event_idx(ready.features & EVENT_IDX != 0);
-        self.block.set_acked_features(ready.features);
-        let interrupt = InterruptTransport::single_queue(self.call.clone());
-        self.block
-            .activate(
-                memory,
-                interrupt,
-                vec![DeviceQueue::new(q, self.kick.clone())],
-            )
-            .map_err(|e| Error::other(format!("block activation: {e:?}")))?;
-        self.kick.write(1)
+        let mut device = self.backend.lock().unwrap();
+        device.set_acked_features(ready.features);
+        let interrupt = InterruptTransport::queue_events(self.calls.clone());
+        device
+            .activate(memory, interrupt, queues)
+            .map_err(|e| Error::other(format!("device activation: {e:?}")))?;
+        for kick in &self.kicks {
+            kick.write(1)?;
+        }
+        Ok(())
     }
 }
 
-impl Drop for Disk<'_> {
+impl Drop for Attached<'_> {
     fn drop(&mut self) {
-        self.block.reset();
+        self.backend
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
     }
 }
 
@@ -186,7 +205,7 @@ impl Drop for Disk<'_> {
 mod tests {
     use super::super::{Mode, driver::tests::Recorder, fixture};
     use super::*;
-    use crate::api::{DiskFormat, SyncMode};
+    use crate::api::{BlockDevice, DiskFormat, SyncMode};
     use std::fs::File;
     use std::os::fd::FromRawFd;
     use std::os::unix::fs::FileExt;
@@ -211,8 +230,9 @@ mod tests {
         device.set_read_only(read_only);
         device.set_parallel_reads(op == READ);
         device.set_read_pool_size(2);
-        let mut disk = Disk::attach(device, &machine, &plan, &driver, 0).unwrap();
-        assert_eq!(disk.block.is_read_only(), read_only);
+        let block = Arc::new(Mutex::new(device.into_block().unwrap()));
+        assert_eq!(block.lock().unwrap().is_read_only(), read_only);
+        let mut disk = Attached::attach(block, &machine, &plan, &driver, 0).unwrap();
         let (ram, base) = match machine.dma(0) {
             Dma::Direct(regions) => (&regions[0], plan.regions[0].base as u64),
             Dma::Buffer(buffer) => (buffer, 0),
@@ -220,10 +240,12 @@ mod tests {
         let queue = Ready {
             reset: 0,
             features: (1 << 32) | (1 << 9) | (u64::from(read_only) << 5),
-            size: 8,
-            desc: base + 4096,
-            avail: base + 8192,
-            used: base + 12288,
+            queues: vec![transport::QueueLayout {
+                size: 8,
+                desc: base + 4096,
+                avail: base + 8192,
+                used: base + 12288,
+            }],
         };
         {
             // The worker has no access to this writable mapping until activation.
@@ -255,7 +277,7 @@ mod tests {
         }
         disk.activate(&queue).unwrap();
         let mut fd = libc::pollfd {
-            fd: disk.call.as_raw_fd(),
+            fd: disk.calls[0].as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
@@ -263,7 +285,7 @@ mod tests {
         let mut completed = 0;
         while completed < expected {
             assert_eq!(unsafe { libc::poll(&mut fd, 1, 5000) }, 1);
-            completed += disk.call.read().unwrap();
+            completed += disk.calls[0].read().unwrap();
         }
         assert_eq!(completed, expected);
         drop(disk);
@@ -293,12 +315,12 @@ mod tests {
             fn event(&self) -> RawFd {
                 -1
             }
-            fn negotiation(&self) -> (u64, u64, u16) {
-                (self.uid, 1 << 32, 8)
+            fn negotiation(&self) -> (u64, u64, &[u16]) {
+                (self.uid, 1 << 32, &[8])
             }
             fn activate(&mut self, queue: &Ready) -> io::Result<()> {
                 let mut seen = self.seen.borrow_mut();
-                seen.push((self.uid, queue.desc));
+                seen.push((self.uid, queue.queues[0].desc));
                 if seen.len() == 2 {
                     self.exit.shutdown(Shutdown::Both)?;
                 }
