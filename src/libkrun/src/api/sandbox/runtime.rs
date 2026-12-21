@@ -25,6 +25,7 @@ impl Sandbox {
 
     pub(super) fn run_with_driver(self, driver: &impl Driver) -> io::Result<i32> {
         let mut machine = Machine::prepare(driver, &self.plan, &self.image)?;
+        machine.debug_console = self.debug_console;
         drop(self.image);
         machine.allocate_buffers(
             driver,

@@ -2245,6 +2245,113 @@
           "ffi_name": "krun_vmm_builder_vcpus"
         },
         {
+          "name": "nitro_cpu_accounting",
+          "doc": [
+            " Attribute Nitro Sandbox guest CPU time to one host thread per vCPU.",
+            " The EIF's CPU accounting flag must match this setting."
+          ],
+          "receiver": "mut",
+          "params": [
+            {
+              "name": "enabled",
+              "param_kind": "regular",
+              "type": "bool"
+            }
+          ],
+          "ret": {
+            "return_kind": "value",
+            "type": "Self",
+            "ref_kind": "mut"
+          },
+          "ffi_name": "krun_vmm_builder_nitro_cpu_accounting",
+          "cfg": {
+            "kind": "all",
+            "value": [
+              {
+                "kind": "feature",
+                "value": "aws-nitro-sandbox"
+              },
+              {
+                "kind": "target_os",
+                "value": "linux"
+              },
+              {
+                "kind": "any",
+                "value": [
+                  {
+                    "kind": "target_arch",
+                    "value": "x86_64"
+                  },
+                  {
+                    "kind": "target_arch",
+                    "value": "aarch64"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "nitro_cpu_ids",
+          "doc": [
+            " Select one nonzero parent CPU ID per Nitro Sandbox vCPU, in order.",
+            " An empty slice restores automatic placement. With overcommit, IDs",
+            " select NUMA placement only."
+          ],
+          "receiver": "mut",
+          "params": [
+            {
+              "name": "ids",
+              "param_kind": "slice",
+              "element": {
+                "type": "u32"
+              },
+              "c_params": [
+                {
+                  "name": "ids",
+                  "c_type": "const uint32_t*"
+                },
+                {
+                  "name": "ids_len",
+                  "c_type": "size_t"
+                }
+              ]
+            }
+          ],
+          "ret": {
+            "return_kind": "value",
+            "type": "Self",
+            "ref_kind": "mut"
+          },
+          "ffi_name": "krun_vmm_builder_nitro_cpu_ids",
+          "cfg": {
+            "kind": "all",
+            "value": [
+              {
+                "kind": "feature",
+                "value": "aws-nitro-sandbox"
+              },
+              {
+                "kind": "target_os",
+                "value": "linux"
+              },
+              {
+                "kind": "any",
+                "value": [
+                  {
+                    "kind": "target_arch",
+                    "value": "x86_64"
+                  },
+                  {
+                    "kind": "target_arch",
+                    "value": "aarch64"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
           "name": "nitro_cpu_overcommit",
           "doc": [
             " Share the parent CPUs for a Nitro Sandbox. Dedicated CPUs are the default.",
@@ -2264,6 +2371,56 @@
             "ref_kind": "mut"
           },
           "ffi_name": "krun_vmm_builder_nitro_cpu_overcommit",
+          "cfg": {
+            "kind": "all",
+            "value": [
+              {
+                "kind": "feature",
+                "value": "aws-nitro-sandbox"
+              },
+              {
+                "kind": "target_os",
+                "value": "linux"
+              },
+              {
+                "kind": "any",
+                "value": [
+                  {
+                    "kind": "target_arch",
+                    "value": "x86_64"
+                  },
+                  {
+                    "kind": "target_arch",
+                    "value": "aarch64"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "nitro_debug_console",
+          "doc": [
+            " Enable Nitro Sandbox debug mode and take ownership of the serial output.",
+            " Use a writable regular file or a nonblocking descriptor, including for",
+            " terminals and `/dev/null`. Pass `None` (C: `-1`) to disable debug mode.",
+            " Debug mode exposes guest logs and zeros the confidential attestation PCRs."
+          ],
+          "receiver": "mut",
+          "params": [
+            {
+              "name": "output",
+              "param_kind": "regular",
+              "type": "OwnedFd",
+              "optional": true
+            }
+          ],
+          "ret": {
+            "return_kind": "value",
+            "type": "Self",
+            "ref_kind": "mut"
+          },
+          "ffi_name": "krun_vmm_builder_nitro_debug_console",
           "cfg": {
             "kind": "all",
             "value": [

@@ -42,6 +42,22 @@ by `NE_GET_SUPPORTED_FLAGS` and the `NE_CREATE_VM2` launch interface.
 An unsupported capability query or missing flags stop the launch before
 VM creation.
 
+## Debug output
+
+Debug mode exposes guest serial output to the parent and zeros the PCRs in
+confidential attestation documents. Leave it disabled for measured workloads.
+For debugging, build the EIF with a serial console (for example,
+`console=ttyS0`) and call `builder.nitro_debug_console(Some(output))` or
+`krun_vmm_builder_nitro_debug_console(builder, fd)`. The builder takes
+ownership of a writable regular file or a nonblocking descriptor. Open
+terminals and `/dev/null` with `O_NONBLOCK`. Pass `None` or
+`-1` to disable debug mode. The console is output-only. The reader polls
+every 100 ms and may lose output when the ring fills or the guest exits.
+
+To verify output, have the guest print a unique marker on its serial
+console and check the parent file after shutdown. Disable debug mode before
+verifying attestation measurements.
+
 ## Choosing a feature
 
 Use `AWS_NITRO_SANDBOX=1` (Cargo feature `aws-nitro-sandbox`) to boot your own
@@ -90,11 +106,37 @@ between low and high RAM for devices. The driver reports the image load
 offset relative to the first RAM region. On Graviton the image and its
 offset must fit in the first 1 GiB even when the sandbox has more RAM.
 With dedicated CPUs the VM creation flags are `0x0242` for direct mode
-and `0x0240` for confidential mode. Debug mode is disabled.
+and `0x0240` for confidential mode. Debug mode is disabled by default.
 
 The payload owns a copy of the EIF. The builder checks RAM fit, device types
 and incompatible options. Omit `.devices(...)` to boot without devices.
 Call `devices.add(...)` for each device in registration order.
+
+## CPU accounting
+
+Set `builder.nitro_cpu_accounting(true)` or
+`krun_vmm_builder_nitro_cpu_accounting(builder, true)` and include bit 12
+(`0x1000`) in the EIF flags. This works independently of CPU overcommit.
+The builder requires matching flags. The driver must support
+`NE_ACCOUNT_VCPU`. Each vCPU registers a host thread named `krun_vcpu N`
+after launch. Read its `guest_time` in field 43 of
+`/proc/<pid>/task/<tid>/stat`. Accounting does not impose a CPU quota.
+To verify attribution, run a CPU-bound task on each guest vCPU and check
+that each thread accumulates guest time with and without overcommit.
+
+## Explicit CPU selection
+
+Use `builder.nitro_cpu_ids(&[2, 18])` or
+`krun_vmm_builder_nitro_cpu_ids(builder, ids, count)` to select one parent
+CPU per vCPU in order. An empty list restores automatic selection on node
+zero. CPU ID zero is reserved for automatic selection by the driver.
+For dedicated CPUs, select complete cores from the pool, including all SMT
+siblings. With overcommit the IDs select NUMA placement only. Memory stays
+on node zero.
+
+To check dedicated placement, keep one guest running and request the same
+core for a second guest. Verify that the second launch fails and that
+selecting a different free core succeeds.
 
 ## CPU overcommit
 

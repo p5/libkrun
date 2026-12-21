@@ -852,11 +852,35 @@ typedef KrunResult (*krun_vmm_builder_vcpus_fn)(KrunVmmBuilder handle, uint8_t c
 
 #if (defined(KRUN_CFG_FEATURE_AWS_NITRO_SANDBOX) && (defined(__linux__) && !defined(__ANDROID__)) && ((defined(__x86_64__) || defined(_M_X64)) || (defined(__aarch64__) || defined(_M_ARM64))))
 /**
+ * Attribute Nitro Sandbox guest CPU time to one host thread per vCPU.
+ * The EIF's CPU accounting flag must match this setting.
+ */
+void krun_vmm_builder_nitro_cpu_accounting(KrunVmmBuilder handle, bool enabled);
+typedef void (*krun_vmm_builder_nitro_cpu_accounting_fn)(KrunVmmBuilder handle, bool enabled);
+
+/**
+ * Select one nonzero parent CPU ID per Nitro Sandbox vCPU, in order.
+ * An empty slice restores automatic placement. With overcommit, IDs
+ * select NUMA placement only.
+ */
+void krun_vmm_builder_nitro_cpu_ids(KrunVmmBuilder handle, const uint32_t* ids, size_t ids_len);
+typedef void (*krun_vmm_builder_nitro_cpu_ids_fn)(KrunVmmBuilder handle, const uint32_t* ids, size_t ids_len);
+
+/**
  * Share the parent CPUs for a Nitro Sandbox. Dedicated CPUs are the default.
  * The EIF's CPU overcommit flag must match this setting.
  */
 void krun_vmm_builder_nitro_cpu_overcommit(KrunVmmBuilder handle, bool enabled);
 typedef void (*krun_vmm_builder_nitro_cpu_overcommit_fn)(KrunVmmBuilder handle, bool enabled);
+
+/**
+ * Enable Nitro Sandbox debug mode and take ownership of the serial output.
+ * Use a writable regular file or a nonblocking descriptor, including for
+ * terminals and `/dev/null`. Pass `None` (C: `-1`) to disable debug mode.
+ * Debug mode exposes guest logs and zeros the confidential attestation PCRs.
+ */
+void krun_vmm_builder_nitro_debug_console(KrunVmmBuilder handle, int output /* ownership moves to the callee, also on failure */);
+typedef void (*krun_vmm_builder_nitro_debug_console_fn)(KrunVmmBuilder handle, int output /* ownership moves to the callee, also on failure */);
 #endif
 
 KrunResult krun_vmm_builder_ram_mib(KrunVmmBuilder handle, uint32_t mib, KrunError* err_out);

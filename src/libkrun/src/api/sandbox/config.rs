@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::io::Read;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 
 pub(crate) use super::events::Timeouts;
@@ -9,6 +10,13 @@ use super::{CPU_OVERCOMMIT, LOW_RAM_MAX_SIZE, Mode, Plan, image_flags, validate_
 #[cfg(feature = "net")]
 use crate::api::NetDevice;
 use crate::api::{BlockDevice, ConfigurationError, VsockDevice, error::PayloadError};
+
+#[derive(Default)]
+pub(crate) struct CpuConfig {
+    pub(crate) ids: Vec<u32>,
+    pub(crate) overcommit: bool,
+    pub(crate) accounting: bool,
+}
 
 pub(crate) struct SandboxImage {
     bytes: Vec<u8>,
@@ -46,10 +54,18 @@ impl SandboxImage {
         cpus: u8,
         ram: u32,
         devices: SandboxDevices,
-        cpu_overcommit: bool,
+        cpu: CpuConfig,
     ) -> Result<Sandbox, ConfigurationError> {
-        let image_overcommit = image_flags(&self.bytes) & CPU_OVERCOMMIT != 0;
-        if image_overcommit != cpu_overcommit {
+        let flags = image_flags(&self.bytes);
+        if (flags & super::CPU_ACCOUNTING != 0) != cpu.accounting {
+            return Err(ConfigurationError::conflicting(
+                "nitro_cpu_accounting",
+                "payload",
+                "CPU accounting must match the EIF flags",
+            ));
+        }
+        let image_overcommit = flags & CPU_OVERCOMMIT != 0;
+        if image_overcommit != cpu.overcommit {
             return Err(ConfigurationError::conflicting(
                 "nitro_cpu_overcommit",
                 "payload",
@@ -73,10 +89,21 @@ impl SandboxImage {
                 }
             }
         }
+        let mut plan = Plan::for_ram(cpus, ram, self.bytes.len(), self.mode)
+            .map_err(|e| ConfigurationError::invalid_arg("ram_mib", e.to_string()))?;
+        if !cpu.ids.is_empty() {
+            if cpu.ids.len() != usize::from(cpus) || cpu.ids.contains(&0) {
+                return Err(ConfigurationError::invalid_arg(
+                    "nitro_cpu_ids",
+                    "expected one nonzero parent CPU ID per vCPU",
+                ));
+            }
+            plan.cpu_ids = cpu.ids;
+        }
         Ok(Sandbox {
-            plan: Plan::for_ram(cpus, ram, self.bytes.len(), self.mode)
-                .map_err(|e| ConfigurationError::invalid_arg("ram_mib", e.to_string()))?,
+            plan,
             image: self.bytes,
+            debug_console: None,
             devices,
         })
     }
@@ -86,6 +113,25 @@ pub(crate) struct Sandbox {
     pub(super) plan: Plan,
     pub(super) image: Vec<u8>,
     pub(super) devices: SandboxDevices,
+    pub(super) debug_console: Option<File>,
+}
+
+impl Sandbox {
+    pub(crate) fn set_debug_console(&mut self, output: OwnedFd) -> Result<(), ConfigurationError> {
+        let file = File::from(output);
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0
+            || flags & libc::O_ACCMODE == libc::O_RDONLY
+            || (flags & libc::O_NONBLOCK == 0 && !file.metadata().is_ok_and(|m| m.is_file()))
+        {
+            return Err(ConfigurationError::invalid_arg(
+                "nitro_debug_console",
+                "expected a writable file or nonblocking output",
+            ));
+        }
+        self.debug_console = Some(file);
+        Ok(())
+    }
 }
 
 pub(crate) struct SandboxDevice<T> {
@@ -112,9 +158,8 @@ mod tests {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::path::PathBuf;
 
-    use super::super::MIB;
     use super::super::driver::tests::Recorder;
-    use super::super::fixture;
+    use super::super::{CPU_ACCOUNTING, CPU_FLAGS, MIB, fixture};
     use super::*;
     use crate::api::{
         ConfigurationError, DeviceManager, DiskFormat, MmioDeviceManager,
@@ -165,8 +210,95 @@ mod tests {
             let PayloadKind::NitroSandbox(image) = payload.kind else {
                 unreachable!()
             };
-            let sandbox = image.build(1, 2, SandboxDevices::default(), false).unwrap();
+            let sandbox = image
+                .build(1, 2, SandboxDevices::default(), CpuConfig::default())
+                .unwrap();
             assert_eq!(sandbox.plan.mode, expected);
+        }
+    }
+
+    #[test]
+    fn debug_console_requires_a_writable_sink() {
+        let (mut image, path) = file();
+        image.write_all(&fixture()).unwrap();
+        let build = |output| {
+            let mut builder = VmmBuilder::new();
+            builder
+                .payload(Payload::load_confidential_eif(&path).unwrap())
+                .nitro_debug_console(Some(output))
+                .vcpus(1)
+                .unwrap()
+                .ram_mib(256)
+                .unwrap();
+            builder.build()
+        };
+        assert!(build(File::open(&path).unwrap().into()).is_err());
+        let mut driver = Recorder::new(Mode::Confidential);
+        driver.debug = true;
+        driver.launch(build(file().0.into()).unwrap());
+    }
+
+    #[test]
+    fn explicit_cpu_ids_require_an_eif_and_one_nonzero_id_per_vcpu() {
+        let (mut image, path) = file();
+        image.write_all(&fixture()).unwrap();
+        let build = |payload, ids: &[u32]| {
+            let mut builder = VmmBuilder::new();
+            builder
+                .payload(payload)
+                .vcpus(2)
+                .unwrap()
+                .ram_mib(2)
+                .unwrap()
+                .nitro_cpu_ids(&[1])
+                .nitro_cpu_ids(ids);
+            builder.build()
+        };
+        for (load, mode) in [
+            (Payload::load_eif as fn(&Path) -> _, Mode::Direct),
+            (Payload::load_confidential_eif, Mode::Confidential),
+        ] {
+            for ids in [&[1][..], &[0, 2], &[1, 2, 3]] {
+                assert!(build(load(&path).unwrap(), ids).is_err());
+            }
+            let mut driver = Recorder::new(mode);
+            driver.launch(build(load(&path).unwrap(), &[18, 2]).unwrap());
+            driver.assert_vcpus(&[18, 2]);
+            let mut driver = Recorder::new(mode);
+            driver.launch(build(load(&path).unwrap(), &[]).unwrap());
+            driver.assert_vcpus(&[]);
+        }
+        assert!(matches!(
+            build(Payload::load_firmware(&path, "").unwrap(), &[2, 18]),
+            Err(ConfigurationError::Conflicting(_))
+        ));
+    }
+
+    #[test]
+    fn accounting_is_independent_of_overcommit_and_requires_a_matching_eif() {
+        for flags in [0, CPU_OVERCOMMIT, CPU_ACCOUNTING, CPU_FLAGS] {
+            let (mut image, path) = file();
+            let mut bytes = fixture();
+            let combined = image_flags(&bytes) | flags;
+            bytes[6..8].copy_from_slice(&combined.to_be_bytes());
+            image.write_all(&bytes).unwrap();
+            for load in [Payload::load_eif, Payload::load_confidential_eif] {
+                for enabled in [false, true] {
+                    let mut builder = VmmBuilder::new();
+                    builder
+                        .payload(load(&path).unwrap())
+                        .vcpus(1)
+                        .unwrap()
+                        .ram_mib(2)
+                        .unwrap()
+                        .nitro_cpu_overcommit(flags & CPU_OVERCOMMIT != 0)
+                        .nitro_cpu_accounting(enabled);
+                    assert_eq!(
+                        builder.build().is_ok(),
+                        enabled == (flags & CPU_ACCOUNTING != 0)
+                    );
+                }
+            }
         }
     }
 

@@ -24,6 +24,7 @@ aws-nitro-sandbox = []
 
 [dependencies]
 libc = "0.2"
+log = "0.4"
 vm-memory = { version = "0.18.0", default-features = false }
 
 [lints.rust]

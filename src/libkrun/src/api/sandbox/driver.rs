@@ -7,11 +7,12 @@ use std::io::{self, Error};
 use std::marker::PhantomData;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
-use std::thread::sleep;
+use std::sync::mpsc;
+use std::thread::{self, sleep};
 use std::time::Duration;
 
 use super::transport::{AddDevice, InfoEvent, Notification};
-use super::{CPU_OVERCOMMIT, MIB, Mode, PCIE_VIRTIO, Plan, image_flags, invalid};
+use super::{CPU_ACCOUNTING, CPU_FLAGS, MIB, Mode, PCIE_VIRTIO, Plan, image_flags, invalid};
 
 const ALIGN: usize = 2 * MIB;
 const DIRECT: u32 = 1 << 1;
@@ -60,7 +61,8 @@ const _: () = {
 };
 
 pub(super) enum Command<'a> {
-    AddVcpu(&'a mut i32),
+    AddAnyVcpu(&'a mut i32),
+    AddVcpu(&'a mut u32),
     SetInfoPage(&'a mut InfoPage),
     GetImageLoad(&'a mut ImageLoad),
     SetMemory(&'a mut MemoryRegion),
@@ -89,7 +91,8 @@ fn request<T>(direction: u32, number: u32, arg: &mut T) -> Request<'_> {
 impl Command<'_> {
     fn request(&mut self) -> Request<'_> {
         match self {
-            Self::AddVcpu(cpu) => request(WRITE, 0x2d, *cpu),
+            Self::AddAnyVcpu(node) => request(WRITE, 0x2d, *node),
+            Self::AddVcpu(cpu) => request(RW, 0x21, *cpu),
             Self::SetInfoPage(page) => request(WRITE, 0x25, *page),
             Self::GetImageLoad(load) => request(RW, 0x22, *load),
             Self::SetMemory(region) => request(WRITE, 0x23, *region),
@@ -278,18 +281,52 @@ impl<'a> Dma<'a> {
     }
 }
 
+fn with_accounting(
+    count: u32,
+    register: impl Fn(u32) -> io::Result<()> + Sync,
+    run: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    thread::scope(|scope| {
+        let mut workers = Vec::new();
+        let register = &register;
+        for index in 0..count {
+            let (ready, result) = mpsc::channel();
+            let (stop, stopped) = mpsc::channel::<()>();
+            thread::Builder::new()
+                .name(format!("krun_vcpu {index}"))
+                .spawn_scoped(scope, move || {
+                    // The driver attributes guest time to the registering task while it lives.
+                    if ready.send(register(index)).is_ok() {
+                        let _ = stopped.recv();
+                    }
+                })?;
+            result.recv().map_err(Error::other)??;
+            // Dropping all senders releases the threads before the scope joins them.
+            workers.push(stop);
+        }
+        run()
+    })
+}
+
+fn account_vcpu(vm: &OwnedFd, index: u32) -> io::Result<()> {
+    // NE_ACCOUNT_VCPU takes the guest index followed by a reserved zero word.
+    ioctl(vm, request(WRITE, 0x2a, &mut [index, 0])).map(|_| ())
+}
+
 // Close the VM before releasing any memory registered with it, including
 // when an intermediate ioctl fails.
 pub(super) struct Machine {
     pub(super) vm: OwnedFd,
     pub(super) info: Mapping,
+    pub(super) debug_console: Option<File>,
+    accounting_vcpus: u32,
     ram: Vec<Mapping>,
     buffers: Option<Vec<Mapping>>,
 }
 
 impl Machine {
     pub(super) fn prepare(driver: &impl Driver, plan: &Plan, image: &[u8]) -> io::Result<Self> {
-        let flags = u32::from(PCIE_VIRTIO | (image_flags(image) & CPU_OVERCOMMIT));
+        let flags = u32::from(PCIE_VIRTIO | (image_flags(image) & CPU_FLAGS));
         if driver.supported()? & flags != flags {
             return Err(invalid("driver lacks required Nitro Sandbox capabilities"));
         }
@@ -297,13 +334,23 @@ impl Machine {
             Mode::Direct => flags | DIRECT,
             Mode::Confidential => flags,
         })?;
-        for _ in 0..plan.cpus {
-            driver.configure(&vm, Command::AddVcpu(&mut 0))?;
+        for mut id in plan.cpu_ids.iter().copied() {
+            if id == 0 {
+                driver.configure(&vm, Command::AddAnyVcpu(&mut 0))?;
+            } else {
+                driver.configure(&vm, Command::AddVcpu(&mut id))?;
+            }
         }
         let info = driver.allocate(ALIGN, false)?;
         let mut machine = Self {
             vm,
             info,
+            debug_console: None,
+            accounting_vcpus: if flags & u32::from(CPU_ACCOUNTING) != 0 {
+                plan.cpu_ids.len() as u32
+            } else {
+                0
+            },
             ram: Vec::new(),
             buffers: (plan.mode == Mode::Confidential).then(Vec::new),
         };
@@ -373,8 +420,22 @@ impl Machine {
         }
     }
 
+    pub(super) fn with_accounting(&self, run: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        if self.accounting_vcpus == 0 {
+            return run();
+        }
+        let vm = &self.vm;
+        with_accounting(self.accounting_vcpus, |index| account_vcpu(vm, index), run)
+    }
+
     pub(super) fn start(&self, driver: &impl Driver) -> io::Result<()> {
-        driver.configure(&self.vm, Command::Start(&mut Start { flags: 0, cid: 0 }))
+        driver.configure(
+            &self.vm,
+            Command::Start(&mut Start {
+                flags: u64::from(self.debug_console.is_some()),
+                cid: 0,
+            }),
+        )
     }
 }
 
@@ -407,9 +468,12 @@ pub(super) mod tests {
         mappings: RefCell<Vec<File>>,
         pub(crate) registered: RefCell<Vec<(u64, u64)>>,
         stop_at_start: bool,
+        cpu_ids: RefCell<Vec<u32>>,
         offset: Option<u64>,
         confidential: bool,
         cpu_overcommit: bool,
+        pub(crate) debug: bool,
+        cpu_accounting: bool,
     }
     impl Recorder {
         pub(crate) fn new(mode: Mode) -> Self {
@@ -425,6 +489,17 @@ pub(super) mod tests {
             let error = vmm.into_sandbox().run_with_driver(self).unwrap_err();
             assert_eq!(error.raw_os_error(), Some(libc::ECANCELED));
             self.assert_released();
+        }
+
+        #[cfg(feature = "aws-nitro-sandbox")]
+        pub(crate) fn assert_vcpus(&self, expected: &[u32]) {
+            assert_eq!(*self.cpu_ids.borrow(), expected);
+            let request = if expected.is_empty() {
+                0x4004ae2d
+            } else {
+                0xc004ae21
+            };
+            assert_eq!(self.calls.borrow()[2..4], [request; 2]);
         }
 
         fn assert_released(&self) {
@@ -455,12 +530,17 @@ pub(super) mod tests {
     impl Driver for Recorder {
         fn supported(&self) -> io::Result<u32> {
             self.call(0x29)?;
-            Ok(if self.cpu_overcommit { 0xa40 } else { 0x240 })
+            Ok(0x240
+                | (u32::from(self.cpu_overcommit) << 11)
+                | (u32::from(self.cpu_accounting) << 12))
         }
         fn create(&self, flags: u32) -> io::Result<OwnedFd> {
             let base = if self.confidential { 0x240 } else { 0x242 };
             let shared = if self.cpu_overcommit { 0x800 } else { 0 };
-            assert_eq!(flags, base | shared);
+            assert_eq!(
+                flags,
+                base | shared | (u32::from(self.cpu_accounting) << 12)
+            );
             self.call(0x30)?;
             let (vm, peer) = UnixStream::pair()?;
             self.peer.replace(Some(peer));
@@ -497,7 +577,8 @@ pub(super) mod tests {
         fn configure(&self, _: &OwnedFd, mut command: Command<'_>) -> io::Result<()> {
             self.call(command.request().code)?;
             match command {
-                Command::AddVcpu(hint) => assert_eq!(*hint, 0),
+                Command::AddAnyVcpu(node) => assert_eq!(*node, 0),
+                Command::AddVcpu(id) => self.cpu_ids.borrow_mut().push(*id),
                 Command::SetInfoPage(page) => assert_eq!(page.size, ALIGN as u64),
                 Command::GetImageLoad(load) => {
                     assert_eq!(load.flags, 1);
@@ -535,7 +616,7 @@ pub(super) mod tests {
                 }
                 Command::SetInfoEvent(event) => assert_eq!(event.vector, 13),
                 Command::Start(start) => {
-                    assert_eq!((start.flags, start.cid), (0, 0));
+                    assert_eq!((start.flags, start.cid), (u64::from(self.debug), 0));
                     if self.stop_at_start {
                         return Err(Error::from_raw_os_error(libc::ECANCELED));
                     }
@@ -606,6 +687,83 @@ pub(super) mod tests {
             driver.cpu_overcommit = true;
             drop(Machine::prepare(&driver, &plan, &image).unwrap());
             driver.assert_released();
+        }
+    }
+
+    #[test]
+    fn accounting_requires_driver_support_and_registers_after_start() {
+        let mut image = fixture();
+        image[6] |= 0x10;
+        for mode in [Mode::Direct, Mode::Confidential] {
+            let plan = Plan::for_ram(2, 2, image.len(), mode).unwrap();
+            let mut driver = Recorder::new(mode);
+            assert!(Machine::prepare(&driver, &plan, &image).is_err());
+            assert_eq!(*driver.calls.borrow(), [0x29]);
+            driver.cpu_accounting = true;
+            let machine = Machine::prepare(&driver, &plan, &image).unwrap();
+            machine.start(&driver).unwrap();
+            assert_eq!(
+                machine
+                    .with_accounting(|| unreachable!())
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::ENOTTY)
+            );
+            drop(machine);
+            driver.assert_released();
+        }
+        assert_eq!(request(WRITE, 0x2a, &mut [0u32; 2]).code, 0x4008ae2a);
+    }
+
+    #[test]
+    fn accounting_threads_live_until_teardown_even_on_partial_failure() {
+        use std::cell::OnceCell;
+        use std::sync::mpsc::RecvTimeoutError;
+
+        thread_local! {
+            static LIFETIME: OnceCell<mpsc::Sender<()>> = const { OnceCell::new() };
+        }
+        for fail in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            let mut workers = Vec::new();
+            let result = with_accounting(
+                2,
+                |index| {
+                    let (alive, exited) = mpsc::channel();
+                    LIFETIME.with(|slot| slot.set(alive).unwrap());
+                    tx.send((index, thread::current(), exited)).unwrap();
+                    if fail && index == 1 {
+                        return Err(Error::from_raw_os_error(libc::EINVAL));
+                    }
+                    Ok(())
+                },
+                || {
+                    assert!(!fail);
+                    workers.extend(rx.try_iter());
+                    assert_eq!(workers.len(), 2);
+                    for (_, _, exited) in &workers {
+                        assert_eq!(
+                            exited.recv_timeout(Duration::from_millis(50)),
+                            Err(RecvTimeoutError::Timeout)
+                        );
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                result.err().and_then(|e| e.raw_os_error()),
+                fail.then_some(libc::EINVAL)
+            );
+            workers.extend(rx.try_iter());
+            assert_eq!(workers.len(), 2);
+            for (n, (index, task, exited)) in (0..).zip(workers) {
+                assert_eq!(
+                    exited.recv_timeout(Duration::from_secs(2)),
+                    Err(RecvTimeoutError::Disconnected)
+                );
+                assert_eq!(index, n);
+                assert_eq!(task.name(), Some(format!("krun_vcpu {index}").as_str()));
+            }
         }
     }
 

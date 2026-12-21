@@ -268,7 +268,11 @@ const _: () = {
     assert!(size_of::<DeviceRecord>() == 2344);
 };
 
-fn find_device(page: VolatileSlice<'_>, uid: u64) -> io::Result<Option<DeviceRecord>> {
+fn find_entry(
+    page: VolatileSlice<'_>,
+    kind: u16,
+    uid: Option<u64>,
+) -> io::Result<Option<VolatileSlice<'_>>> {
     let Ok(header) = page.read_obj::<Header>(0) else {
         return Ok(None);
     };
@@ -285,24 +289,64 @@ fn find_device(page: VolatileSlice<'_>, uid: u64) -> io::Result<Option<DeviceRec
         let entry = page
             .read_obj::<DirectoryEntry>(pos)
             .map_err(|_| invalid("invalid Nitro directory entry"))?;
-        if entry.kind != DEVICE_ENTRY || entry.uid != uid {
+        if entry.kind != kind || uid.is_some_and(|id| entry.uid != id) {
             continue;
         }
         let offset = entry.offset as usize;
         let len = entry.size as usize;
-        if len < size_of::<DeviceRecord>()
-            || offset < end
-            || offset > page.len()
-            || len > page.len() - offset
-        {
-            return Err(invalid("invalid device mirror range"));
+        if offset < end || offset > page.len() || len > page.len() - offset {
+            return Err(invalid("invalid Nitro directory range"));
         }
         return page
-            .read_obj(offset)
+            .subslice(offset, len)
             .map(Some)
-            .map_err(|_| invalid("invalid device mirror"));
+            .map_err(|_| invalid("invalid Nitro directory range"));
     }
     Ok(None)
+}
+
+pub(super) fn write_console(
+    page: VolatileSlice<'_>,
+    cursor: &mut u32,
+    output: &mut impl io::Write,
+) -> io::Result<()> {
+    const SERIAL: u16 = 1;
+    let Some(ring) = find_entry(page, SERIAL, None)? else {
+        return Ok(());
+    };
+    let [end, capacity]: [u32; 2] = ring
+        .read_obj(0)
+        .map_err(|_| invalid("missing serial ring header"))?;
+    if capacity == 0 || capacity as usize > ring.len() - 8 {
+        return Err(invalid("invalid serial ring capacity"));
+    }
+    // The producer may have lapped us since the last poll.
+    let mut remaining = end.wrapping_sub(*cursor).min(capacity);
+    *cursor = end.wrapping_sub(remaining);
+    let mut bytes = [0; 4096];
+    while remaining > 0 {
+        let pos = *cursor % capacity;
+        let len = (remaining.min(capacity - pos) as usize).min(bytes.len());
+        ring.read_slice(&mut bytes[..len], 8 + pos as usize)
+            .map_err(|_| invalid("invalid serial ring"))?;
+        let written = match output.write(&bytes[..len]) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                break;
+            }
+            result => result?,
+        };
+        *cursor = cursor.wrapping_add(written as u32);
+        remaining -= written as u32;
+        if written < len {
+            break;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn ready(
@@ -313,9 +357,12 @@ pub(super) fn ready(
     plan: &Plan,
     buffer_len: Option<usize>,
 ) -> io::Result<Option<Ready>> {
-    let Some(record) = find_device(page, uid)? else {
+    let Some(entry) = find_entry(page, DEVICE_ENTRY, Some(uid))? else {
         return Ok(None);
     };
+    let record: DeviceRecord = entry
+        .read_obj(0)
+        .map_err(|_| invalid("invalid device mirror"))?;
     let status = record.status;
     if status & NEEDS_RESET_OR_FAILED != 0 {
         return Err(invalid("device failed or needs reset"));
@@ -402,16 +449,50 @@ mod tests {
         page[80] = 42;
         page[256] = 7;
         assert!(
-            find_device(page.as_mut_slice().into(), 1)
+            find_entry(page.as_mut_slice().into(), DEVICE_ENTRY, Some(1))
                 .unwrap()
                 .is_none()
         );
-        let record = find_device(page.as_mut_slice().into(), 42)
+        let record = find_entry(page.as_mut_slice().into(), DEVICE_ENTRY, Some(42))
             .unwrap()
             .unwrap();
-        assert_eq!(record.reset, 7);
+        assert_eq!(record.read_obj::<DeviceRecord>(0).unwrap().reset, 7);
         page[68..72].copy_from_slice(&64u32.to_le_bytes());
-        assert!(find_device(page.as_mut_slice().into(), 42).is_err());
+        assert!(find_entry(page.as_mut_slice().into(), DEVICE_ENTRY, Some(42)).is_err());
+    }
+
+    #[test]
+    fn console_handles_overrun_partial_output_and_counter_wrap() {
+        let mut page = vec![0; 76];
+        page[..4].copy_from_slice(b"NICS");
+        page[8] = 1;
+        page[16] = 1;
+        page[20] = 64;
+        page[24] = 12;
+        page[64] = 6;
+        page[68] = 4;
+        page[72..].copy_from_slice(b"efcd");
+        let mut cursor = 0;
+        let mut out = [0; 2];
+        write_console(
+            page.as_mut_slice().into(),
+            &mut cursor,
+            &mut out.as_mut_slice(),
+        )
+        .unwrap();
+        assert_eq!(&out, b"cd");
+        assert_eq!(cursor, 4);
+        let mut output = Vec::new();
+        write_console(page.as_mut_slice().into(), &mut cursor, &mut output).unwrap();
+        assert_eq!(output, b"ef");
+        cursor = u32::MAX;
+        page[64] = 1;
+        write_console(page.as_mut_slice().into(), &mut cursor, &mut output).unwrap();
+        assert_eq!(output, b"efde");
+        for bad in [0, 5] {
+            page[68] = bad;
+            assert!(write_console(page.as_mut_slice().into(), &mut cursor, &mut output).is_err());
+        }
     }
 
     fn block_mirror() -> Vec<u8> {
